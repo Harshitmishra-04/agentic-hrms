@@ -42,6 +42,7 @@ from app.services import (
     recommendation_service,
     skill_gap_service,
 )
+from frontend import account_ui
 
 
 def _load_local_service(module_name: str):
@@ -250,6 +251,42 @@ if current_principal is None:
             st.error("Authentication service is not configured. Contact an administrator.")
         except AuthenticationError as exc:
             st.error(str(exc))
+
+    with st.expander("Accept Invitation", expanded=False):
+        with st.form("accept_invite_form", clear_on_submit=True):
+            inv_token = st.text_input("Invitation token", type="password", key="inv_token")
+            inv_username = st.text_input("Username (optional verification)", key="inv_username")
+            inv_password = st.text_input("New password", type="password", key="inv_password")
+            inv_confirm = st.text_input("Confirm new password", type="password", key="inv_confirm")
+            inv_submit = st.form_submit_button("Activate account")
+        if inv_submit:
+            try:
+                account_ui.accept_invitation_ui(
+                    token=inv_token,
+                    password=inv_password,
+                    confirm_password=inv_confirm,
+                    username=inv_username or None,
+                )
+                st.success("Account activated. You can now sign in with your new password.")
+            except Exception as exc:
+                st.error(account_ui.safe_error_message(exc))
+
+    with st.expander("Complete Password Reset", expanded=False):
+        with st.form("reset_password_form", clear_on_submit=True):
+            rst_token = st.text_input("Reset token", type="password", key="rst_token")
+            rst_password = st.text_input("New password", type="password", key="rst_password")
+            rst_confirm = st.text_input("Confirm new password", type="password", key="rst_confirm")
+            rst_submit = st.form_submit_button("Reset password")
+        if rst_submit:
+            try:
+                account_ui.complete_password_reset_ui(
+                    token=rst_token,
+                    new_password=rst_password,
+                    confirm_password=rst_confirm,
+                )
+                st.success("Password updated. You can now sign in with your new password.")
+            except Exception as exc:
+                st.error(account_ui.safe_error_message(exc))
     st.stop()
 
 with st.sidebar:
@@ -264,7 +301,13 @@ with st.sidebar:
 
 st.title("Workforce Intelligence Dashboard")
 st.caption("Authenticated workforce intelligence view with server-side RBAC enforcement.")
-tab1, tab2, tab3, tab4 = st.tabs(["Dashboard", "Ask HR Policy", "Workforce Intelligence Agent", "Career Path Simulation"])
+_can_manage_users = has_permission(current_principal, Permission.USERS_MANAGE)
+_tab_labels = ["Dashboard", "Ask HR Policy", "Workforce Intelligence Agent", "Career Path Simulation", "Account"]
+if _can_manage_users:
+    _tab_labels.append("User Management")
+_tabs = st.tabs(_tab_labels)
+tab1, tab2, tab3, tab4, tab_account = _tabs[0], _tabs[1], _tabs[2], _tabs[3], _tabs[4]
+tab_admin = _tabs[5] if _can_manage_users else None
 
 with tab1:
     _can_view_dashboard = has_permission(current_principal, Permission.DASHBOARD_READ)
@@ -896,3 +939,189 @@ with tab3:
             st.error("Database service is not configured.")
         except Exception:
             st.error("Agent workflow failed. Please try again later.")
+
+with tab_account:
+    st.subheader("Account & Password")
+    st.caption("Changing your password immediately signs you out and invalidates all active tokens.")
+    with st.form("change_password_form", clear_on_submit=True):
+        cur_pw = st.text_input("Current password", type="password", key="chg_cur_pw")
+        new_pw = st.text_input("New password", type="password", key="chg_new_pw")
+        confirm_pw = st.text_input("Confirm new password", type="password", key="chg_confirm_pw")
+        pw_submit = st.form_submit_button("Change password", type="primary")
+    if pw_submit:
+        try:
+            account_ui.change_password_ui(
+                st.session_state,
+                current_principal,
+                current_password=cur_pw,
+                new_password=new_pw,
+                confirm_password=confirm_pw,
+            )
+            st.success("Password changed. Redirecting to sign in...")
+            st.rerun()
+        except Exception as exc:
+            st.error(account_ui.safe_error_message(exc))
+
+if tab_admin is not None:
+    with tab_admin:
+        st.subheader("User Management (HR Admin)")
+        st.caption("Roles cannot be edited here. One-time tokens are shown only once on creation.")
+
+        filter_col1, filter_col2, filter_col3 = st.columns(3)
+        with filter_col1:
+            role_filter = st.selectbox("Role filter", ["All", "hr_admin", "manager", "employee"])
+        with filter_col2:
+            status_filter = st.selectbox("Status filter", ["All", "Active", "Inactive"])
+        with filter_col3:
+            page_num = st.number_input("Page", min_value=1, value=1, step=1)
+        page_size = 25
+        role_arg = None if role_filter == "All" else role_filter
+        active_arg = None if status_filter == "All" else (status_filter == "Active")
+
+        try:
+            listing = account_ui.list_users_ui(
+                current_principal,
+                limit=page_size,
+                offset=(int(page_num) - 1) * page_size,
+                role=role_arg,
+                is_active=active_arg,
+            )
+            users = listing.get("items", [])
+            st.caption(f"Showing {len(users)} of {listing.get('total', 0)} accounts")
+            if users:
+                st.dataframe(pd.DataFrame(users), use_container_width=True, hide_index=True)
+            else:
+                st.info("No matching user accounts found.")
+        except Exception as exc:
+            st.error(account_ui.safe_error_message(exc))
+            users = []
+
+        st.divider()
+        st.markdown("#### Invite Employee or Manager")
+        with st.form("admin_invite_form", clear_on_submit=True):
+            inv_col1, inv_col2 = st.columns(2)
+            with inv_col1:
+                new_username = st.text_input("Username")
+                new_role = st.selectbox("Role", ["employee", "manager"])
+                new_email = st.text_input("Email (optional)")
+            with inv_col2:
+                new_dept = st.text_input("Department (optional)")
+                new_emp_id_raw = st.text_input("Employee ID (optional integer)")
+                new_ttl = st.number_input("Expiry (hours)", min_value=1, max_value=336, value=72, step=1)
+            invite_submit = st.form_submit_button("Create invitation", type="primary")
+        if invite_submit:
+            try:
+                parsed_emp_id = account_ui.parse_optional_employee_id(new_emp_id_raw)
+                created = account_ui.invite_user_ui(
+                    current_principal,
+                    username=new_username,
+                    role=new_role,
+                    email=new_email.strip() or None,
+                    employee_id=parsed_emp_id,
+                    department=new_dept.strip() or None,
+                    expires_in_hours=int(new_ttl),
+                )
+                st.success(f"Invitation created for '{created['user']['username']}'.")
+                st.warning("Copy this one-time invitation token now and deliver it securely. It will not be shown again.")
+                st.code(created["invite_token"], language=None)
+                st.caption(f"Expires at: {created['expires_at']}")
+            except Exception as exc:
+                st.error(account_ui.safe_error_message(exc))
+
+        if users:
+            st.divider()
+            st.markdown("#### Manage Existing Account")
+            user_choices = {f"{u['username']} (#{u['id']} — {u['role']})": u for u in users}
+            selected_label = st.selectbox("Select account", list(user_choices.keys()))
+            selected_user = user_choices[selected_label]
+            selected_id = int(selected_user["id"])
+
+            with st.form("admin_edit_user_form"):
+                edit_email = st.text_input("Email", value=selected_user.get("email") or "")
+                edit_dept = st.text_input("Department", value=selected_user.get("department") or "")
+                edit_emp_raw = st.text_input(
+                    "Employee ID (blank to unlink)",
+                    value=str(selected_user["employee_id"]) if selected_user.get("employee_id") is not None else "",
+                )
+                edit_submit = st.form_submit_button("Save profile changes")
+            if edit_submit:
+                try:
+                    parsed_edit_emp = account_ui.parse_optional_employee_id(edit_emp_raw)
+                    account_ui.update_user_ui(
+                        current_principal,
+                        selected_id,
+                        email=edit_email.strip() or None,
+                        department=edit_dept.strip() or None,
+                        employee_id=parsed_edit_emp,
+                    )
+                    st.success("Account updated.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(account_ui.safe_error_message(exc))
+
+            act_col1, act_col2, act_col3 = st.columns(3)
+            with act_col1:
+                if selected_user.get("is_active"):
+                    if st.button("Deactivate account", key=f"deact_{selected_id}"):
+                        try:
+                            account_ui.set_user_active_ui(current_principal, selected_id, is_active=False)
+                            st.success("Account deactivated.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(account_ui.safe_error_message(exc))
+                else:
+                    if st.button("Activate account", key=f"act_{selected_id}"):
+                        try:
+                            account_ui.set_user_active_ui(current_principal, selected_id, is_active=True)
+                            st.success("Account activated.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(account_ui.safe_error_message(exc))
+            with act_col2:
+                reset_ttl = st.number_input("Reset expiry (h)", min_value=1, max_value=72, value=1, step=1, key=f"rttl_{selected_id}")
+            with act_col3:
+                if st.button("Issue password reset token", key=f"rst_{selected_id}"):
+                    try:
+                        reset_out = account_ui.request_password_reset_ui(
+                            current_principal,
+                            selected_id,
+                            expires_in_hours=int(reset_ttl),
+                        )
+                        st.warning("Copy this one-time password reset token now and deliver it securely. It will not be shown again.")
+                        st.code(reset_out["reset_token"], language=None)
+                        st.caption(f"Expires at: {reset_out['expires_at']}")
+                    except Exception as exc:
+                        st.error(account_ui.safe_error_message(exc))
+
+            if selected_user.get("role") == "manager":
+                st.markdown("##### Manager-to-Employee Assignments")
+                current_assigned = selected_user.get("managed_employee_ids", [])
+                st.caption(f"Currently assigned employee IDs: {current_assigned or 'None'}")
+                asg_col1, asg_col2 = st.columns(2)
+                with asg_col1:
+                    add_emp_id = st.number_input("Assign employee ID", min_value=1, step=1, key=f"add_asg_{selected_id}")
+                    if st.button("Assign", key=f"btn_add_asg_{selected_id}"):
+                        try:
+                            account_ui.assign_manager_employee_ui(
+                                current_principal,
+                                manager_user_id=selected_id,
+                                employee_id=int(add_emp_id),
+                            )
+                            st.success(f"Assigned employee #{int(add_emp_id)}.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(account_ui.safe_error_message(exc))
+                with asg_col2:
+                    if current_assigned:
+                        rm_emp_id = st.selectbox("Remove employee ID", current_assigned, key=f"rm_asg_{selected_id}")
+                        if st.button("Remove", key=f"btn_rm_asg_{selected_id}"):
+                            try:
+                                account_ui.remove_manager_employee_ui(
+                                    current_principal,
+                                    manager_user_id=selected_id,
+                                    employee_id=int(rm_emp_id),
+                                )
+                                st.success(f"Removed employee #{int(rm_emp_id)}.")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(account_ui.safe_error_message(exc))
