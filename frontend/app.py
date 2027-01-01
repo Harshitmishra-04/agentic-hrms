@@ -13,6 +13,8 @@ sys.path[:] = [entry for entry in sys.path if os.path.abspath(entry or os.curdir
 sys.path.insert(0, project_root)
 
 # Direct imports instead of HTTP calls
+from app.db.config import DatabaseConfigError
+from app.db.session import db_session
 from app.ml.predictor import get_risk_thresholds
 from app.security.auth import (
     AuthConfigError,
@@ -31,7 +33,15 @@ from app.security.session import (
     login_session,
     logout_session,
 )
-from app.services import attrition_service, engagement_service, recommendation_service, skill_gap_service, rag_service, agentic_service
+from app.services import (
+    agentic_service,
+    attrition_service,
+    dashboard_service,
+    engagement_service,
+    rag_service,
+    recommendation_service,
+    skill_gap_service,
+)
 
 
 def _load_local_service(module_name: str):
@@ -57,41 +67,51 @@ APP_RUNTIME_REVISION = "service-fix-2026-09-02"
 
 
 def fetch_json(base_url: str, path: str, principal: Principal):
-    """Direct function calls with server-side RBAC enforcement."""
+    """Database-backed service calls with server-side RBAC enforcement."""
     require_permission(principal, Permission.DASHBOARD_READ)
-    # Map API paths to service functions
-    if path == "/dashboard/summary":
-        attr_summary = attrition_service.get_overall_attrition_summary()
-        eng_summary = engagement_service.get_overall_engagement_summary()
-        skills_summary = skill_gap_service.get_org_skill_gaps_summary()
-        avg_skill_gap_count = skill_gap_service.get_org_avg_skill_gap_count()
-        recs_summary = recommendation_service.get_recommendations_summary()
-        return {
-            "attrition": attr_summary,
-            "engagement": eng_summary,
-            "skills": skills_summary,
-            "avg_skill_gap_count": avg_skill_gap_count,
-            "recommendations": recs_summary,
-        }
-    elif path.startswith("/dashboard/attrition-by-department"):
-        return attrition_service.get_attrition_by_department()
-    elif path.startswith("/dashboard/skill-gaps"):
-        limit = int(path.split("=")[1]) if "=" in path else 100
-        return skill_gap_service.get_top_missing_skills(limit=limit)
-    elif path.startswith("/dashboard/recommendations"):
-        return recommendation_service.get_recommendations_summary()
+    with db_session() as db:
+        if path == "/dashboard/summary":
+            try:
+                attr_summary = attrition_service.get_overall_attrition_summary_db(db, principal)
+            except AuthorizationError:
+                attr_summary = {}
+            try:
+                eng_summary = engagement_service.get_overall_engagement_summary_db(db, principal)
+            except AuthorizationError:
+                eng_summary = {}
+            skills_summary = skill_gap_service.get_org_skill_gaps_summary_db(db, principal)
+            avg_skill_gap_count = skill_gap_service.get_org_avg_skill_gap_count_db(db, principal)
+            recs_summary = recommendation_service.get_recommendations_summary_db(db, principal)
+            return {
+                "attrition": attr_summary,
+                "engagement": eng_summary,
+                "skills": {**skills_summary, "avg_skill_gap_count": avg_skill_gap_count},
+                "avg_skill_gap_count": avg_skill_gap_count,
+                "recommendations": recs_summary,
+            }
+        elif path.startswith("/dashboard/attrition-by-department"):
+            try:
+                return attrition_service.get_attrition_by_department_db(db, principal)
+            except AuthorizationError:
+                return []
+        elif path.startswith("/dashboard/skill-gaps"):
+            limit = int(path.split("=")[1]) if "=" in path else 100
+            return skill_gap_service.get_top_missing_skills_db(db, principal, limit=limit)
+        elif path.startswith("/dashboard/recommendations"):
+            return recommendation_service.get_recommendations_summary_db(db, principal)
     return {}
 
 
 def fetch_employee(base_url: str, employee_id: int, principal: Principal):
-    """Direct employee lookup with server-side permission and scope checks."""
+    """Database-backed employee lookup with server-side permission and scope checks."""
     require_permission(principal, Permission.EMPLOYEE_READ)
     require_employee_access(principal, int(employee_id))
-    return attrition_service.get_employee_intelligence(int(employee_id))
+    with db_session() as db:
+        return attrition_service.get_employee_intelligence_db(db, int(employee_id), principal)
 
 
 def post_json(base_url: str, path: str, payload: dict, principal: Principal):
-    """Direct service calls with server-side RBAC enforcement."""
+    """Database-backed / RAG service calls with server-side RBAC enforcement."""
     if path == "/rag/ask":
         require_permission(principal, Permission.RAG_ASK)
         ask = getattr(rag_service, "ask_question", None)
@@ -102,13 +122,8 @@ def post_json(base_url: str, path: str, payload: dict, principal: Principal):
         require_permission(principal, Permission.AGENT_WORKFORCE_CHECK)
         emp_id = int(payload.get("employee_id"))
         require_employee_access(principal, emp_id)
-        run_check = getattr(agentic_service, "run_workforce_check", None)
-        if run_check is None:
-            raise RuntimeError(
-                "The deployed agentic_service.py is outdated. "
-                "Reboot Streamlit after pulling the latest main revision."
-            )
-        return run_check(emp_id, principal=principal)
+        with db_session() as db:
+            return agentic_service.run_workforce_check_db(emp_id, principal=principal, db=db)
     return {}
 
 def onet_basic_skill_names() -> set[str]:
@@ -139,111 +154,34 @@ def split_gaps_by_onet_family(gaps: list[dict], basic_names: set[str]) -> tuple[
 
 
 def build_org_gap_analytics(principal: Principal) -> pd.DataFrame:
-    """Return org-wide skill demand vs availability by skill.
+    """Return org-wide skill demand vs availability by skill from the database.
 
     Requires DASHBOARD_READ permission so unauthorized roles cannot read
     organization-wide skill gap analytics through this helper.
     """
     require_permission(principal, Permission.DASHBOARD_READ)
-    emp_skills_path = os.path.join("data", "processed", "employee_skills.csv")
-    emp_gaps_path = os.path.join("data", "processed", "employee_skill_gaps.csv")
-    role_skills_path = os.path.join("data", "processed", "role_skills.csv")
-
-    if not all(os.path.exists(p) for p in [emp_skills_path, emp_gaps_path, role_skills_path]):
-        return pd.DataFrame(columns=["skill", "Required", "Available", "Gap", "Reskill (60%)", "Hire externally (40%)"])
-
-    emp_skills = pd.read_csv(emp_skills_path)
-    employee_roles = pd.read_csv(emp_gaps_path)[["employee_id", "onet_soc_code"]].drop_duplicates()
-    role_skills = pd.read_csv(role_skills_path)
-
-    required_counts = {}
-    for _, row in employee_roles.iterrows():
-        onet = row["onet_soc_code"]
-        req_skills = role_skills.loc[role_skills["O*NET-SOC Code"] == onet, "Skill Name"].tolist()
-        for skill in req_skills:
-            required_counts[skill] = required_counts.get(skill, 0) + 1
-
-    available_counts = emp_skills["current_skill"].value_counts().to_dict()
-    rows = []
-    for skill, required in required_counts.items():
-        available = int(available_counts.get(skill, 0))
-        gap = max(required - available, 0)
-        rows.append({
-            "skill": skill,
-            "Required": int(required),
-            "Available": int(available),
-            "Gap": int(gap),
-            "Reskill (60%)": int(round(gap * 0.6)),
-            "Hire externally (40%)": int(round(gap * 0.4)),
-        })
-
+    with db_session() as db:
+        rows = dashboard_service.build_org_gap_analytics_db(db, principal)
     if not rows:
         return pd.DataFrame(columns=["skill", "Required", "Available", "Gap", "Reskill (60%)", "Hire externally (40%)"])
+    return pd.DataFrame(rows)
 
-    return pd.DataFrame(rows).sort_values("Gap", ascending=False).reset_index(drop=True)
 
-
-def get_employee_current_role(employee_id: int) -> tuple[str | None, str | None, str | None]:
-    gap_path = os.path.join("data", "processed", "employee_skill_gaps.csv")
-    if not os.path.exists(gap_path):
-        return None, None, None
-    emp_gaps = pd.read_csv(gap_path)
-    emp_row = emp_gaps[emp_gaps["employee_id"] == employee_id]
-    if emp_row.empty:
-        return None, None, None
-    current_role = emp_row.iloc[0].get("job_role")
-    onet_soc_code = emp_row.iloc[0].get("onet_soc_code")
-    return current_role, onet_soc_code, str(onet_soc_code)
+def get_employee_current_role(employee_id: int, principal: Principal) -> tuple[str | None, str | None, str | None]:
+    with db_session() as db:
+        current_role, onet_soc_code = dashboard_service.get_employee_current_role_db(
+            db, int(employee_id), principal
+        )
+    return current_role, onet_soc_code, str(onet_soc_code) if onet_soc_code else None
 
 
 def compute_target_role_readiness(employee_id: int, target_onet: str, principal: Principal) -> dict:
     require_permission(principal, Permission.CAREER_SIMULATE)
     require_employee_access(principal, int(employee_id))
-    emp_skills_path = os.path.join("data", "processed", "employee_skills.csv")
-    role_skills_path = os.path.join("data", "processed", "role_skills.csv")
-    role_reference_path = os.path.join("data", "processed", "role_reference.csv")
-
-    if not all(os.path.exists(p) for p in [emp_skills_path, role_skills_path, role_reference_path]):
-        return {"error": "Required files missing for career-path simulation."}
-
-    emp_skills = pd.read_csv(emp_skills_path)
-    role_skills = pd.read_csv(role_skills_path)
-    role_reference = pd.read_csv(role_reference_path)
-    target_role = role_reference[role_reference["onet_soc_code"] == target_onet]
-    if target_role.empty:
-        return {"error": f"Target role {target_onet} was not found in role_reference.csv."}
-
-    current_role_name, current_onet, _ = get_employee_current_role(employee_id)
-    current_skills = set(
-        emp_skills.loc[emp_skills["employee_id"] == employee_id, "current_skill"].dropna().astype(str).tolist()
-    )
-    required = role_skills.loc[role_skills["O*NET-SOC Code"] == target_onet].copy()
-    if required.empty:
-        return {"error": f"No skill requirements are available for target O*NET code {target_onet}."}
-
-    total_required = float(required["Relevance Score"].sum())
-    matched = float(required[required["Skill Name"].isin(current_skills)]["Relevance Score"].sum())
-    readiness_today = (matched / total_required * 100) if total_required > 0 else 0.0
-
-    missing = required.loc[~required["Skill Name"].isin(current_skills)].copy()
-    missing = missing.sort_values("Relevance Score", ascending=False).head(3)
-    projected_gain = float(missing["Relevance Score"].sum())
-    projected_after = min(((matched + projected_gain) / total_required * 100) if total_required > 0 else 0.0, 100.0)
-
-    return {
-        "employee_id": employee_id,
-        "current_role": current_role_name,
-        "current_onet": current_onet,
-        "target_role": target_role.iloc[0]["role_title"],
-        "target_onet": target_onet,
-        "readiness_today": float(readiness_today),
-        "projected_after": float(projected_after),
-        "current_skill_count": len(current_skills),
-        "required_skill_count": int(len(required)),
-        "missing_skill_count": int(len(missing)),
-        "missing_skills": missing["Skill Name"].tolist(),
-        "missing_skill_importance": [float(x) for x in missing["Relevance Score"].tolist()],
-    }
+    with db_session() as db:
+        return dashboard_service.compute_target_role_readiness_db(
+            db, int(employee_id), str(target_onet), principal
+        )
 
 
 st.set_page_config(
@@ -351,13 +289,14 @@ with tab1:
         if not isinstance(recs_payload, dict):
             recs_payload = {}
 
+    except DatabaseConfigError:
+        st.error("Database service is not configured. Contact an administrator.")
+        st.stop()
     except AuthorizationError as exc:
         st.warning(str(exc))
         summary, dept_rows, skill_payload, recs_payload = {}, [], [], {}
-    except Exception as exc:
-        st.error(
-            f"Error loading dashboard data: {exc}"
-        )
+    except Exception:
+        st.error("Unable to load dashboard data from the database.")
         st.stop()
 
     dept_df = pd.DataFrame(dept_rows)
@@ -559,8 +498,11 @@ with tab1:
             except AuthorizationError as exc:
                 st.error(str(exc))
                 record = None
-            except Exception as exc:
-                st.error(f"Employee lookup failed: {exc}")
+            except DatabaseConfigError:
+                st.error("Database service is not configured.")
+                record = None
+            except Exception:
+                st.error("Employee lookup failed. Please try again later.")
                 record = None
 
             if record is None:
@@ -602,94 +544,37 @@ with tab1:
                 # Calculate org average skill gap count
                 org_avg_gaps = skills.get("avg_skill_gap_count", 0)
                 
-                # Calculate readiness scores
-                readiness_path = os.path.join("data", "processed", "employee_skill_gaps.csv")
-                role_skills_path = os.path.join("data", "processed", "role_skills.csv")
-                emp_skills_path = os.path.join("data", "processed", "employee_skills.csv")
-                recs_path = os.path.join("data", "processed", "employee_recommendations_pivoted_v3.csv")
-                courses_path = os.path.join("data", "processed", "courses.csv")
-                
+                # Calculate readiness scores & course recommendations from SQL
                 readiness_today = 0.0
                 projected_readiness = 0.0
-                
-                if os.path.exists(readiness_path) and os.path.exists(role_skills_path) and os.path.exists(emp_skills_path):
-                    try:
-                        # Get employee's O*NET-SOC code and missing skills
-                        emp_gaps_df = pd.read_csv(readiness_path)
-                        emp_gaps = emp_gaps_df[emp_gaps_df["employee_id"] == int(employee_id)]
-                        
-                        if not emp_gaps.empty:
-                            onet_soc_code = emp_gaps.iloc[0]["onet_soc_code"]
-                            missing_skills_with_importance = dict(zip(emp_gaps["missing_skill"], emp_gaps["importance_score"]))
-                            
-                            # Get all required skills for this role
-                            role_skills_df = pd.read_csv(role_skills_path)
-                            role_required = role_skills_df[role_skills_df["O*NET-SOC Code"] == onet_soc_code]
-                            
-                            if not role_required.empty:
-                                total_required_importance = role_required["Relevance Score"].sum()
-                                
-                                # Get employee's current skills
-                                emp_skills_df = pd.read_csv(emp_skills_path)
-                                emp_current_skills = emp_skills_df[emp_skills_df["employee_id"] == int(employee_id)]["current_skill"].tolist()
-                                
-                                # Calculate weighted readiness today
-                                matched_importance = 0.0
-                                for _, req_skill in role_required.iterrows():
-                                    skill_name = req_skill["Skill Name"]
-                                    importance = req_skill["Relevance Score"]
-                                    if skill_name in emp_current_skills:
-                                        matched_importance += importance
-                                
-                                readiness_today = (matched_importance / total_required_importance * 100) if total_required_importance > 0 else 0.0
-                                
-                                # Get target skills from recommended courses
-                                if os.path.exists(recs_path) and os.path.exists(courses_path):
-                                    recs_df = pd.read_csv(recs_path)
-                                    courses_df = pd.read_csv(courses_path)
-                                    
-                                    emp_recs = recs_df[recs_df["employee_id"] == int(employee_id)]
-                                    if not emp_recs.empty:
-                                        rec_row = emp_recs.iloc[0]
-                                        course_titles = [
-                                            rec_row.get("recommended_course_1"),
-                                            rec_row.get("recommended_course_2"),
-                                            rec_row.get("recommended_course_3")
-                                        ]
-                                        course_titles = [c for c in course_titles if pd.notna(c) and c != ""]
-                                        
-                                        # Get target skills from courses
-                                        target_skills = []
-                                        for title in course_titles:
-                                            course_match = courses_df[courses_df["course_title"] == title]
-                                            if not course_match.empty:
-                                                target_skills.append(course_match.iloc[0]["target_skill"])
-                                        
-                                        # Calculate projected readiness (assume target skills are acquired)
-                                        projected_matched_importance = matched_importance
-                                        for target_skill in target_skills:
-                                            # Find importance of this target skill in role requirements
-                                            skill_importance = role_required[role_required["Skill Name"] == target_skill]["Relevance Score"]
-                                            if not skill_importance.empty:
-                                                projected_matched_importance += skill_importance.iloc[0]
-                                        
-                                        projected_readiness = (projected_matched_importance / total_required_importance * 100) if total_required_importance > 0 else 0.0
-                                        projected_readiness = min(projected_readiness, 100.0)  # Cap at 100%
-                    except Exception as e:
-                        st.warning(f"Could not calculate readiness scores: {e}")
-                
+                rec_details = []
+                try:
+                    with db_session() as db:
+                        readiness_data = dashboard_service.get_employee_readiness_and_courses_db(
+                            db, int(employee_id), current_principal
+                        )
+                    readiness_today = float(readiness_data.get("readiness_today", 0.0))
+                    projected_readiness = float(readiness_data.get("projected_readiness", 0.0))
+                    rec_details = readiness_data.get("course_details") or []
+                except AuthorizationError as exc:
+                    st.error(str(exc))
+                except DatabaseConfigError:
+                    st.error("Database service is not configured.")
+                except Exception:
+                    st.warning("Could not calculate readiness scores from the database.")
+
                 st.write(
                     f"**Engagement score:** {eng if eng is not None else 'not linked (separate engagement dataset)'}  \n"
                     f"**Skill gap count:** {skill_gap_count} (org average: {org_avg_gaps:.1f})"
                 )
-                
+
                 # Readiness scoring section
                 if readiness_today > 0 or projected_readiness > 0:
                     st.write("**Readiness scoring**")
                     r1, r2 = st.columns(2)
                     r1.metric("Readiness today", f"{readiness_today:.1f}%")
                     r2.metric("Projected after plan", f"{projected_readiness:.1f}%")
-                    
+
                     # Before/after bar chart
                     readiness_df = pd.DataFrame({
                         "Scenario": ["Today", "After completing courses"],
@@ -712,42 +597,11 @@ with tab1:
                         plot_bgcolor="#f8f9fa"
                     )
                     st.plotly_chart(fig_readiness, use_container_width=True)
-                
-                # Course recommendations - show all 3 (reuse paths from readiness calculation)
-                if os.path.exists(recs_path) and os.path.exists(courses_path):
-                    recs_df = pd.read_csv(recs_path)
-                    courses_df = pd.read_csv(courses_path)
-                    
-                    emp_recs = recs_df[recs_df["employee_id"] == int(employee_id)]
-                    if not emp_recs.empty:
-                        rec_row = emp_recs.iloc[0]
-                        course_titles = [
-                            rec_row.get("recommended_course_1"),
-                            rec_row.get("recommended_course_2"),
-                            rec_row.get("recommended_course_3")
-                        ]
-                        course_titles = [c for c in course_titles if pd.notna(c) and c != ""]
-                        
-                        if course_titles:
-                            # Look up course details
-                            rec_details = []
-                            for title in course_titles:
-                                course_match = courses_df[courses_df["course_title"] == title]
-                                if not course_match.empty:
-                                    rec_details.append({
-                                        "course_title": title,
-                                        "target_skill": course_match.iloc[0]["target_skill"],
-                                        "difficulty": course_match.iloc[0]["difficulty"]
-                                    })
-                                else:
-                                    rec_details.append({
-                                        "course_title": title,
-                                        "target_skill": "n/a",
-                                        "difficulty": "n/a"
-                                    })
-                            
-                            st.write("**Course recommendations**")
-                            st.dataframe(pd.DataFrame(rec_details), hide_index=True, width="stretch")
+
+                # Course recommendations - show all 3 from SQL
+                if rec_details:
+                    st.write("**Course recommendations**")
+                    st.dataframe(pd.DataFrame(rec_details), hide_index=True, width="stretch")
                 
                 # Missing skills section
                 gaps = record.get("skill_gap_list")
@@ -827,88 +681,101 @@ with tab2:
                 else:
                     st.info("No sources retrieved.")
                     
-            except Exception as exc:
-                st.error(f"RAG query failed: {exc}")
+            except AuthorizationError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("RAG query failed. Please try again later.")
 
 with tab4:
     st.subheader("Career Path Simulation")
     st.caption(
         "Pick an employee and a target role. The dashboard compares the employee's current-role skills to the target-role requirements, then shows readiness before and after completing the recommended course plan."
     )
-    role_ref = pd.read_csv(os.path.join("data", "processed", "role_reference.csv"))
-    role_options = role_ref[["onet_soc_code", "role_title"]].drop_duplicates().sort_values("role_title")
+    try:
+        with db_session() as db:
+            role_list = dashboard_service.list_target_roles_db(db, current_principal)
+        role_options = pd.DataFrame(role_list)
+    except DatabaseConfigError:
+        st.error("Database service is not configured. Contact an administrator.")
+        role_options = pd.DataFrame(columns=["onet_soc_code", "role_title"])
+    except AuthorizationError as exc:
+        st.warning(str(exc))
+        role_options = pd.DataFrame(columns=["onet_soc_code", "role_title"])
+    except Exception:
+        st.error("Unable to load target roles from the database.")
+        role_options = pd.DataFrame(columns=["onet_soc_code", "role_title"])
 
-    sim_col1, sim_col2 = st.columns(2)
-    with sim_col1:
-        if current_principal.role == "employee" and current_principal.employee_id is not None:
-            sim_employee_id = int(current_principal.employee_id)
-            st.number_input("Employee ID", min_value=1, step=1, value=sim_employee_id, key="sim_employee_id", disabled=True)
-        else:
-            sim_employee_id = st.number_input("Employee ID", min_value=1, step=1, value=1, key="sim_employee_id")
-    with sim_col2:
-        sim_target_title = st.selectbox("Target role", role_options["role_title"].tolist(), index=role_options["role_title"].tolist().index("Sales Engineers") if "Sales Engineers" in role_options["role_title"].tolist() else 0)
+    if role_options.empty:
+        st.info("No target roles available in the database.")
+    else:
+        sim_col1, sim_col2 = st.columns(2)
+        with sim_col1:
+            if current_principal.role == "employee" and current_principal.employee_id is not None:
+                sim_employee_id = int(current_principal.employee_id)
+                st.number_input("Employee ID", min_value=1, step=1, value=sim_employee_id, key="sim_employee_id", disabled=True)
+            else:
+                sim_employee_id = st.number_input("Employee ID", min_value=1, step=1, value=1, key="sim_employee_id")
+        with sim_col2:
+            role_titles = role_options["role_title"].tolist()
+            sim_target_title = st.selectbox("Target role", role_titles, index=role_titles.index("Sales Engineers") if "Sales Engineers" in role_titles else 0)
 
-    sim_target_onet = role_options.loc[role_options["role_title"] == sim_target_title, "onet_soc_code"].iloc[0]
-    if st.button("Run career path simulation", type="primary"):
-        try:
-            require_permission(current_principal, Permission.CAREER_SIMULATE)
-            require_employee_access(current_principal, int(sim_employee_id))
-            result = compute_target_role_readiness(int(sim_employee_id), str(sim_target_onet), current_principal)
-        except AuthorizationError as exc:
-            st.error(str(exc))
-            result = None
-        if result is None:
-            pass
-        elif "error" in result:
-            st.error(result["error"])
-        else:
-            st.subheader(f"Target role: {result['target_role']} ({result['target_onet']})")
-            st.write(f"Current role: {result['current_role']} ({result['current_onet']})")
-            readiness_df = pd.DataFrame({
-                "Scenario": ["Current role readiness", "After recommended course plan"],
-                "Readiness %": [result["readiness_today"], result["projected_after"]],
-            })
-            fig = px.bar(
-                readiness_df,
-                x="Scenario",
-                y="Readiness %",
-                color="Scenario",
-                color_discrete_map={"Current role readiness": "#94a3b8", "After recommended course plan": "#10b981"},
-                title="Readiness before vs after completing the recommended gap plan",
-            )
-            fig.update_layout(
-                template="plotly_white",
-                showlegend=False,
-                yaxis_range=[0, 100],
-                font=dict(color="#1a1a1a"),
-                paper_bgcolor="#ffffff",
-                plot_bgcolor="#f8f9fa"
-            )
-            st.plotly_chart(fig, use_container_width=True)
+        sim_target_onet = role_options.loc[role_options["role_title"] == sim_target_title, "onet_soc_code"].iloc[0]
+        if st.button("Run career path simulation", type="primary"):
+            try:
+                require_permission(current_principal, Permission.CAREER_SIMULATE)
+                require_employee_access(current_principal, int(sim_employee_id))
+                result = compute_target_role_readiness(int(sim_employee_id), str(sim_target_onet), current_principal)
+            except AuthorizationError as exc:
+                st.error(str(exc))
+                result = None
+            except DatabaseConfigError:
+                st.error("Database service is not configured.")
+                result = None
+            if result is None:
+                pass
+            elif "error" in result:
+                st.error(result["error"])
+            else:
+                st.subheader(f"Target role: {result['target_role']} ({result['target_onet']})")
+                st.write(f"Current role: {result['current_role']} ({result['current_onet']})")
+                readiness_df = pd.DataFrame({
+                    "Scenario": ["Current role readiness", "After recommended course plan"],
+                    "Readiness %": [result["readiness_today"], result["projected_after"]],
+                })
+                fig = px.bar(
+                    readiness_df,
+                    x="Scenario",
+                    y="Readiness %",
+                    color="Scenario",
+                    color_discrete_map={"Current role readiness": "#94a3b8", "After recommended course plan": "#10b981"},
+                    title="Readiness before vs after completing the recommended gap plan",
+                )
+                fig.update_layout(
+                    template="plotly_white",
+                    showlegend=False,
+                    yaxis_range=[0, 100],
+                    font=dict(color="#1a1a1a"),
+                    paper_bgcolor="#ffffff",
+                    plot_bgcolor="#f8f9fa"
+                )
+                st.plotly_chart(fig, use_container_width=True)
 
-            c1, c2 = st.columns(2)
-            c1.metric("Readiness today", f"{result['readiness_today']:.1f}%")
-            c2.metric("Projected after plan", f"{result['projected_after']:.1f}%")
+                c1, c2 = st.columns(2)
+                c1.metric("Readiness today", f"{result['readiness_today']:.1f}%")
+                c2.metric("Projected after plan", f"{result['projected_after']:.1f}%")
 
-            st.write("**Skills that remain missing for the target role**")
-            missing = pd.DataFrame({
-                "missing_skill": result["missing_skills"],
-                "importance": result["missing_skill_importance"],
-            })
-            st.dataframe(missing, hide_index=True, width="stretch")
+                st.write("**Skills that remain missing for the target role**")
+                missing = pd.DataFrame({
+                    "missing_skill": result["missing_skills"],
+                    "importance": result["missing_skill_importance"],
+                })
+                st.dataframe(missing, hide_index=True, width="stretch")
 
-            st.write("**Current-role vs target-role comparison**")
-            current_skills = set(pd.read_csv(os.path.join("data", "processed", "employee_skills.csv")).loc[
-                lambda d: d["employee_id"] == int(sim_employee_id), "current_skill"
-            ].dropna().astype(str).tolist())
-            target_required = pd.read_csv(os.path.join("data", "processed", "role_skills.csv"))
-            target_required = target_required[target_required["O*NET-SOC Code"] == sim_target_onet]
-            current_role = pd.read_csv(os.path.join("data", "processed", "employee_skill_gaps.csv"))
-            current_role = current_role[current_role["employee_id"] == int(sim_employee_id)]
-            current_role_name = current_role["job_role"].iloc[0] if not current_role.empty else "Unknown"
-            st.write(f"Employee {sim_employee_id} is currently in {current_role_name} and is evaluating a move to {result['target_role']}.")
-            st.write(f"Current skills held: {len(current_skills)}")
-            st.write(f"Target-role requirements: {len(target_required)} skills")
+                st.write("**Current-role vs target-role comparison**")
+                current_role_name = result.get("current_role") or "Unknown"
+                st.write(f"Employee {sim_employee_id} is currently in {current_role_name} and is evaluating a move to {result['target_role']}.")
+                st.write(f"Current skills held: {result['current_skill_count']}")
+                st.write(f"Target-role requirements: {result['required_skill_count']} skills")
 
 with tab3:
     st.subheader("Workforce Intelligence Agent")
@@ -1017,5 +884,9 @@ with tab3:
                     else:
                         st.info(f"Status: {step_status}")
                         
-        except Exception as exc:
-            st.error(f"Agent workflow failed: {exc}")
+        except AuthorizationError as exc:
+            st.error(str(exc))
+        except DatabaseConfigError:
+            st.error("Database service is not configured.")
+        except Exception:
+            st.error("Agent workflow failed. Please try again later.")
