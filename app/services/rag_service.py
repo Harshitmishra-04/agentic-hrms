@@ -5,7 +5,7 @@ from sentence_transformers import SentenceTransformer, CrossEncoder
 from rank_bm25 import BM25Okapi
 import re
 import time
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from openai import OpenAI
 from dotenv import load_dotenv
 
@@ -14,49 +14,198 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..
 CHROMA_DIR = os.path.join(PROJECT_ROOT, "data", "chroma_db")
 POLICIES_DIR = os.path.join(PROJECT_ROOT, "data", "hr_policies")
 COLLECTION_NAME = "hr_policies"
+DEFAULT_CHUNK_SIZE = 500
+DEFAULT_CHUNK_OVERLAP = 50
+
+
+def chunk_text(
+    text: str,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+) -> List[str]:
+    """Split text into deterministic overlapping character chunks."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer")
+    if chunk_overlap < 0 or chunk_overlap >= chunk_size:
+        raise ValueError("chunk_overlap must satisfy 0 <= chunk_overlap < chunk_size")
+
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    if not cleaned:
+        return []
+
+    chunks: List[str] = []
+    step = chunk_size - chunk_overlap
+    start = 0
+    while start < len(cleaned):
+        end = start + chunk_size
+        chunk = cleaned[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= len(cleaned):
+            break
+        start += step
+    return chunks
+
+
+def extract_policy_chunks(
+    policies_dir: str = POLICIES_DIR,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+) -> List[Dict[str, Any]]:
+    """Extract and chunk all readable HR policy PDFs with consistent metadata."""
+    if not os.path.isdir(policies_dir):
+        return []
+
+    records: List[Dict[str, Any]] = []
+    for filename in sorted(os.listdir(policies_dir)):
+        if not filename.lower().endswith(".pdf"):
+            continue
+        path = os.path.join(policies_dir, filename)
+        reader = PdfReader(path)
+        full_text = "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+        doc_id = os.path.splitext(filename)[0]
+        for chunk_id, chunk in enumerate(
+            chunk_text(full_text, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+        ):
+            records.append(
+                {
+                    "id": f"{doc_id}__chunk_{chunk_id}",
+                    "document": chunk,
+                    "metadata": {
+                        "source_file": filename,
+                        "chunk_id": chunk_id,
+                        "document_id": doc_id,
+                        "chunk_size": chunk_size,
+                        "chunk_overlap": chunk_overlap,
+                    },
+                }
+            )
+    return records
+
+
+def index_policy_documents(
+    collection: Any,
+    embedding_model: Any,
+    policies_dir: str = POLICIES_DIR,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    force_rebuild: bool = False,
+) -> int:
+    """
+    Idempotently index HR policy PDFs into a Chroma collection.
+
+    Returns the number of chunks written (0 when collection is already populated
+    and force_rebuild is False).
+    """
+    existing_count = collection.count()
+    if existing_count > 0 and not force_rebuild:
+        return 0
+
+    records = extract_policy_chunks(
+        policies_dir=policies_dir,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+    )
+    if not records:
+        raise RuntimeError(f"No readable HR policy PDFs found in {policies_dir}")
+
+    if force_rebuild and existing_count > 0:
+        existing = collection.get()
+        existing_ids = existing.get("ids") or []
+        if existing_ids:
+            collection.delete(ids=existing_ids)
+
+    ids = [r["id"] for r in records]
+    documents = [r["document"] for r in records]
+    metadatas = [r["metadata"] for r in records]
+    encoded = embedding_model.encode(documents)
+    embeddings = encoded.tolist() if hasattr(encoded, "tolist") else list(encoded)
+
+    upsert = getattr(collection, "upsert", None)
+    if callable(upsert):
+        upsert(
+            ids=ids,
+            documents=documents,
+            metadatas=metadatas,
+            embeddings=embeddings,
+        )
+    else:
+        collection.add(
+            ids=ids,
+            documents=documents,
+            metadatas=metadatas,
+            embeddings=embeddings,
+        )
+
+    print(f"Indexed {len(records)} HR policy chunks into ChromaDB")
+    return len(records)
+
 
 class RAGService:
-    def __init__(self):
+    def __init__(
+        self,
+        chroma_dir: str = CHROMA_DIR,
+        policies_dir: str = POLICIES_DIR,
+        collection_name: str = COLLECTION_NAME,
+        embedding_model: Optional[Any] = None,
+        reranker: Optional[Any] = None,
+        openai_client: Optional[Any] = None,
+    ):
         """Initialize RAG service with models and vector database."""
         init_start = time.time()
-        
-        # Load embedding model
-        print("Loading sentence transformer models...")
+        self.chroma_dir = chroma_dir
+        self.policies_dir = policies_dir
+        self.collection_name = collection_name
+
+        # Load embedding model (or reuse injected instance)
         embedding_start = time.time()
-        self.embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+        if embedding_model is None:
+            print("Loading sentence transformer models...")
+            self.embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+        else:
+            self.embedding_model = embedding_model
         embedding_time = time.time() - embedding_start
         print(f"  ✓ Embedding model loaded in {embedding_time:.2f}s")
-        
-        # Load reranker model
+
+        # Load reranker model (or reuse injected instance)
         reranker_start = time.time()
-        self.reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+        if reranker is None:
+            self.reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+        else:
+            self.reranker = reranker
         reranker_time = time.time() - reranker_start
         print(f"  ✓ Reranker model loaded in {reranker_time:.2f}s")
-        
-        # Connect to ChromaDB
-        print(f"Connecting to ChromaDB at {CHROMA_DIR}...")
+
+        # Connect to ChromaDB and ensure policy index exists
+        print(f"Connecting to ChromaDB at {self.chroma_dir}...")
         chroma_start = time.time()
-        self.chroma_client = chromadb.PersistentClient(path=CHROMA_DIR)
-        self.collection = self.chroma_client.get_or_create_collection(name=COLLECTION_NAME)
+        os.makedirs(self.chroma_dir, exist_ok=True)
+        self.chroma_client = chromadb.PersistentClient(path=self.chroma_dir)
+        self.collection = self.chroma_client.get_or_create_collection(name=self.collection_name)
         if self.collection.count() == 0:
-            self._index_policy_pdfs()
+            try:
+                self._index_policy_pdfs()
+            except Exception as exc:
+                print(f"Warning: failed to initialize HR policy index: {exc}")
         chroma_time = time.time() - chroma_start
         print(f"  ✓ ChromaDB connected in {chroma_time:.2f}s")
-        
+
         # Load documents for BM25
         bm25_start = time.time()
         self._load_documents_for_bm25()
         bm25_time = time.time() - bm25_start
         print(f"  ✓ BM25 documents loaded in {bm25_time:.2f}s")
-        
+
         # Initialize OpenRouter client for LLM generation
         client_start = time.time()
         load_dotenv()
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY")
         # Use specific free model instead of router for more predictable response format
         self.llm_model = "inclusionai/ling-3.0-flash-fin:free"
-        
-        if self.openrouter_api_key:
+
+        if openai_client is not None:
+            self.openai_client = openai_client
+        elif self.openrouter_api_key:
             self.openai_client = OpenAI(
                 base_url="https://openrouter.ai/api/v1",
                 api_key=self.openrouter_api_key
@@ -66,55 +215,36 @@ class RAGService:
             self.openai_client = None
             print("OPENROUTER_API_KEY not set - will use template-based answers")
         client_time = time.time() - client_start
-        
+
         total_init_time = time.time() - init_start
         print(f"\n✓ RAG service initialization complete in {total_init_time:.2f}s")
         print(f"  Breakdown: embedding={embedding_time:.2f}s, reranker={reranker_time:.2f}s, chroma={chroma_time:.2f}s, bm25={bm25_time:.2f}s, client={client_time:.2f}s")
-        
+
     def _load_documents_for_bm25(self):
         """Load documents from ChromaDB for BM25 indexing."""
         print("Loading documents for BM25 indexing...")
         result = self.collection.get()
-        
-        self.documents = result['documents']
-        self.metadatas = result['metadatas']
-        self.ids = result['ids']
-        
+
+        self.documents = result.get('documents') or []
+        self.metadatas = result.get('metadatas') or []
+        self.ids = result.get('ids') or []
+
         # Tokenize documents for BM25
         self.tokenized_docs = [self._tokenize(doc) for doc in self.documents]
-        
-        # Initialize BM25
-        self.bm25 = BM25Okapi(self.tokenized_docs)
-        
+
+        # Initialize BM25 only when documents exist
+        self.bm25 = BM25Okapi(self.tokenized_docs) if self.tokenized_docs else None
+
         print(f"Loaded {len(self.documents)} documents for BM25")
 
-    def _index_policy_pdfs(self):
-        """Build the policy collection on a fresh deployment if it is absent/empty."""
-        documents = []
-        metadatas = []
-        ids = []
-        for filename in sorted(os.listdir(POLICIES_DIR)) if os.path.isdir(POLICIES_DIR) else []:
-            if not filename.lower().endswith(".pdf"):
-                continue
-            path = os.path.join(POLICIES_DIR, filename)
-            reader = PdfReader(path)
-            text = "\n".join(page.extract_text() or "" for page in reader.pages).strip()
-            if text:
-                documents.append(text)
-                metadatas.append({"source": filename})
-                ids.append(os.path.splitext(filename)[0])
-
-        if not documents:
-            raise RuntimeError(f"No readable HR policy PDFs found in {POLICIES_DIR}")
-
-        embeddings = self.embedding_model.encode(documents).tolist()
-        self.collection.add(
-            ids=ids,
-            documents=documents,
-            metadatas=metadatas,
-            embeddings=embeddings,
+    def _index_policy_pdfs(self, force_rebuild: bool = False) -> int:
+        """Build the policy collection using the shared chunked indexer."""
+        return index_policy_documents(
+            collection=self.collection,
+            embedding_model=self.embedding_model,
+            policies_dir=self.policies_dir,
+            force_rebuild=force_rebuild,
         )
-        print(f"Indexed {len(documents)} HR policy documents into ChromaDB")
     
     def _tokenize(self, text: str) -> List[str]:
         """Simple tokenization for BM25."""
@@ -125,40 +255,49 @@ class RAGService:
     
     def _vector_search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         """Perform vector search using ChromaDB."""
+        if not self.documents:
+            return []
+        n_results = min(top_k, len(self.documents))
         query_embedding = self.embedding_model.encode([query])
         results = self.collection.query(
-            query_embeddings=query_embedding.tolist(),
-            n_results=top_k
+            query_embeddings=query_embedding.tolist() if hasattr(query_embedding, "tolist") else list(query_embedding),
+            n_results=n_results
         )
-        
+
         vector_results = []
-        for i in range(len(results['documents'][0])):
+        docs = (results.get('documents') or [[]])[0]
+        metas = (results.get('metadatas') or [[]])[0]
+        ids = (results.get('ids') or [[]])[0]
+        distances = (results.get('distances') or [[]])[0]
+        for i in range(len(docs)):
             vector_results.append({
-                'document': results['documents'][0][i],
-                'metadata': results['metadatas'][0][i],
-                'id': results['ids'][0][i],
-                'score': results['distances'][0][i]  # Actually cosine distance
+                'document': docs[i],
+                'metadata': metas[i] or {},
+                'id': ids[i],
+                'score': distances[i]
             })
-        
+
         return vector_results
-    
+
     def _bm25_search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         """Perform BM25 search."""
+        if self.bm25 is None or not self.documents:
+            return []
         tokenized_query = self._tokenize(query)
         doc_scores = self.bm25.get_scores(tokenized_query)
-        
+
         # Get top-k documents
         top_indices = sorted(range(len(doc_scores)), key=lambda i: doc_scores[i], reverse=True)[:top_k]
-        
+
         bm25_results = []
         for idx in top_indices:
             bm25_results.append({
                 'document': self.documents[idx],
-                'metadata': self.metadatas[idx],
+                'metadata': self.metadatas[idx] or {},
                 'id': self.ids[idx],
-                'score': doc_scores[idx]
+                'score': float(doc_scores[idx])
             })
-        
+
         return bm25_results
     
     def _hybrid_search(self, query: str, top_k: int = 10) -> List[Dict[str, Any]]:
@@ -196,11 +335,12 @@ class RAGService:
                 }
         
         # Calculate hybrid score (weighted average)
+        max_bm25 = max((s['bm25_score'] for s in combined.values()), default=0.0)
         for doc_id, result in combined.items():
-            # Normalize scores to 0-1 range (simple approach)
+            # Normalize scores safely
             vector_score = result['vector_score']
-            bm25_score = result['bm25_score'] / max(score['bm25_score'] for score in combined.values()) if any(s['bm25_score'] > 0 for s in combined.values()) else 0
-            
+            bm25_score = (result['bm25_score'] / max_bm25) if max_bm25 > 0 else 0.0
+
             # Hybrid score: 60% vector, 40% BM25
             result['hybrid_score'] = 0.6 * vector_score + 0.4 * bm25_score
         
@@ -315,7 +455,10 @@ Note: LLM generation failed ({str(e)}). Using template-based answer. Check your 
         # Step 3: Generate answer
         answer_start = time.time()
         context_docs = [result['document'] for result in reranked_results]
-        answer = self._generate_answer(query, context_docs)
+        if not context_docs:
+            answer = "No HR policy documents are currently indexed to answer this question."
+        else:
+            answer = self._generate_answer(query, context_docs)
         timing['llm_answer'] = time.time() - answer_start
         print(f"✓ LLM answer generation: {timing['llm_answer']:.2f}s")
         

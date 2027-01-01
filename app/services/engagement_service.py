@@ -1,8 +1,17 @@
 import os
 import pandas as pd
+from sqlalchemy.orm import Session
+
+from app.repositories import survey_repo
+from app.security.auth import Principal
 
 ENGAGEMENT_PATH = os.path.join("data", "processed", "engagement_data.csv")
 RAW_HR_PATH = os.path.join("data", "raw", "hr_performance_engagement.csv")
+
+
+def get_overall_engagement_summary_db(db: Session, principal: Principal) -> dict:
+    """Return isolated survey cohort summary via survey_repo (hr_admin only)."""
+    return survey_repo.get_engagement_summary(db, principal)
 
 def get_overall_engagement_summary() -> dict:
     """

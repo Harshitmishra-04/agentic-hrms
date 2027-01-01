@@ -145,6 +145,47 @@ The system follows a layered architecture:
 - **Course catalog**: Limited to 35 synthetic courses. Expand for broader skill coverage.
 - **Agent routing**: Uses simplified rule-based routing, not full LLM-driven tool selection.
 
+## Authentication & Security (Phase 2)
+
+Protected FastAPI endpoints and Streamlit workflows require verified authentication and server-side RBAC. There are **no hardcoded default users, passwords, or signing keys**.
+
+### Roles & Permissions
+
+| Role | Scope & Permissions |
+|------|---------------------|
+| `hr_admin` | Full access: dashboards, attrition prediction, all employee records, RAG policy Q&A, workforce-check agent (all 6 tools), career path simulation |
+| `manager` | Dashboards, RAG policy Q&A, employee lookup / workforce check / career simulation **only** for own `employee_id` and configured `managed_employee_ids`; no attrition prediction |
+| `employee` | RAG policy Q&A and self-service access **only** to own `employee_id` (3 agent tools permitted: profile, skills, course recommendations; no org-wide dashboards or attrition prediction) |
+
+### Required Environment Variables
+
+Configure in `.env` (local) or platform secrets (deployment):
+
+- `APP_ENV` — `production` (default, enforces >=32-character signing secret) or `development`
+- `AUTH_SECRET_KEY` — HS256 signing key (`python -c "import secrets; print(secrets.token_urlsafe(32))"`)
+- `AUTH_TOKEN_TTL_SECONDS` — token lifetime in seconds (default `3600`)
+- `CORS_ALLOWED_ORIGINS` — comma-separated trusted origins (wildcards `*` are rejected; defaults to `http://localhost:8501,http://127.0.0.1:8501`)
+- `AUTH_USERS_JSON` — JSON object keyed by username containing `password_hash`, `role`, and optional `employee_id`, `department`, `managed_employee_ids`
+
+### Generating Password Hashes
+
+```bash
+python -m app.security.hash_password
+```
+
+Passwords are hashed with `bcrypt` (if installed) or stdlib `PBKDF2-HMAC-SHA256` (260,000 iterations).
+
+### Login & Logout Flow
+
+- **FastAPI:** `POST /auth/login` issues a signed, time-limited HS256 Bearer token. Pass `Authorization: Bearer <token>` to protected endpoints (`GET /auth/me`, `POST /auth/logout`, `/dashboard/*`, `/employees/{id}`, `/predict/attrition`, `/rag/ask`, `/agent/workforce-check`). Unauthenticated requests return **401**; unauthorized role/scope requests return **403**. Client-supplied `user_role` fields are ignored server-side.
+- **Streamlit:** Renders a sign-in gate before executing any protected tab or service call. The signed token is kept in `st.session_state["auth_token"]`, re-verified on every rerun (expired/tampered tokens clear the session), and removed on **Log out**.
+
+### Known Deployment Limitations
+
+- Login rate limiting (`LoginRateLimiter`) is in-memory and resets on process restart.
+- Bearer tokens are stateless (logout instructs clients to discard the token; no server-side revocation list).
+- Streamlit Cloud runs services in-process rather than over HTTP to FastAPI; both paths share `app/security/` RBAC enforcement.
+
 ## License
 
 This project is for demonstration and educational purposes. Sample data files are from public datasets (Kaggle, O*NET).

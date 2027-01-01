@@ -1,0 +1,51 @@
+"""Authentication and server-side RBAC package for Agentic HRMS."""
+
+from app.security.auth import (
+    AuthConfigError,
+    AuthenticationError,
+    AuthorizationError,
+    LoginRateLimiter,
+    Principal,
+    authenticate_user,
+    create_access_token,
+    get_cors_allowed_origins,
+    hash_password,
+    verify_access_token,
+    verify_password,
+)
+from app.security.rbac import (
+    ROLE_PERMISSIONS,
+    TOOL_PERMISSIONS,
+    VALID_ROLES,
+    Permission,
+    can_access_employee,
+    can_use_tool,
+    get_current_principal,
+    has_permission,
+    require_employee_access,
+    require_permission,
+)
+
+__all__ = [
+    "AuthConfigError",
+    "AuthenticationError",
+    "AuthorizationError",
+    "LoginRateLimiter",
+    "Principal",
+    "authenticate_user",
+    "create_access_token",
+    "get_cors_allowed_origins",
+    "hash_password",
+    "verify_access_token",
+    "verify_password",
+    "ROLE_PERMISSIONS",
+    "TOOL_PERMISSIONS",
+    "VALID_ROLES",
+    "Permission",
+    "can_access_employee",
+    "can_use_tool",
+    "get_current_principal",
+    "has_permission",
+    "require_employee_access",
+    "require_permission",
+]
