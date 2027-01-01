@@ -14,6 +14,7 @@ chromadb
 pypdf
 rank-bm25
 langgraph
+langchain-core>=1.0,<2.0
 plotly
 python-dotenv
 openai
