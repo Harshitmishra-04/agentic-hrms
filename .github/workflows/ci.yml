@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      APP_ENV: test
+      AUTH_SECRET_KEY: ci-only-synthetic-signing-secret-at-least-32-chars!
+      DATABASE_URL: sqlite:///./ci_alembic_check.db
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Check dependency consistency
+        run: pip check
+
+      - name: Compile Python sources
+        run: python -m compileall -q app frontend tests
+
+      - name: Verify Alembic migration cycle (temporary SQLite)
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+          rm -f ci_alembic_check.db
+
+      - name: Run pytest suite (excluding live RAG latency script)
+        run: pytest --ignore=tests/test_rag_latency.py -q
