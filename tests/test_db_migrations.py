@@ -22,6 +22,9 @@ EXPECTED_TABLES = {
     "prediction_logs",
     "survey_engagement_records",
     "survey_performance_records",
+    "users",
+    "manager_employee_assignments",
+    "account_tokens",
 }
 
 
@@ -39,7 +42,7 @@ def test_alembic_upgrade_head_and_downgrade_roundtrip(tmp_path, monkeypatch):
     cfg = _make_alembic_config(db_url)
 
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "0001_initial_schema"
+    assert script.get_current_head() == "0002_user_accounts"
 
     command.upgrade(cfg, "head")
 

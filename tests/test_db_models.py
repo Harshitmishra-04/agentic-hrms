@@ -21,6 +21,9 @@ EXPECTED_TABLES = {
     "prediction_logs",
     "survey_engagement_records",
     "survey_performance_records",
+    "users",
+    "manager_employee_assignments",
+    "account_tokens",
 }
 
 
