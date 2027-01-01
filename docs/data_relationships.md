@@ -24,6 +24,7 @@ The following datasets exist in `data/processed/` at this stage:
 > - `employees.csv` uses `EmployeeNumber` as its Primary Key.
 > - `engagement_data.csv` and `performance_history.csv` use `Employee ID` as their Primary/Foreign Key.
 > - **There is no relationship/join key between them**. They are kept as separate analytical tables and must NOT be merged.
+> - `employee_intelligence.csv` retains `avg_engagement_score`, `avg_satisfaction_score`, and `avg_work_life_balance_score` explicitly as `null` (`NaN`) to preserve schema compatibility without fabricating employee-level links from coincidental integer IDs.
 
 ### 2.2. `engagement_data.csv` and `performance_history.csv`
 - **Relationship**: 1-to-1 matching on `Employee ID`.

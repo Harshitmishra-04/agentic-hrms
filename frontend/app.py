@@ -735,7 +735,8 @@ with tab2:
                 if sources:
                     for i, source in enumerate(sources, 1):
                         score = source.get('score', 0)
-                        file_name = source.get('metadata', {}).get('source_file', 'Unknown')
+                        source_meta = source.get('metadata') or {}
+                        file_name = source_meta.get('source_file') or source_meta.get('source') or 'Unknown'
                         document = source.get('document', '')
                         
                         # Trim document to whole word boundaries

@@ -58,10 +58,11 @@ __pycache__/
 *.so
 .Python
 
-# Data files (keep structure, ignore content for large files)
-# Note: For Streamlit Cloud deployment, chroma_db and processed data are committed
+# Data files (keep structure, ignore content for large/generated files)
+# Note: Generated ChromaDB runtime files are ignored; policy PDFs are indexed on demand
 data/raw/**/*.csv
 data/predictions/*.csv
+data/chroma_db/
 *.db
 *.sqlite
 *.sqlite3
