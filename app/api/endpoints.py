@@ -131,6 +131,7 @@ def run_workforce_check(request: AgentWorkflowRequest):
     Returns a structured trace with each step's tool name, inputs, and output.
     Respects ToolAuthorizer permissions - blocked steps are reported clearly.
     """
+    logger = get_logger()
     try:
         return agentic_service.run_workforce_check(request.employee_id, request.user_role)
     except Exception as e:

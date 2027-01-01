@@ -13,6 +13,7 @@ sys.path[:] = [entry for entry in sys.path if os.path.abspath(entry or os.curdir
 sys.path.insert(0, project_root)
 
 # Direct imports instead of HTTP calls
+from app.ml.predictor import get_risk_thresholds
 from app.services import attrition_service, engagement_service, recommendation_service, skill_gap_service, rag_service, agentic_service
 
 
@@ -32,44 +33,6 @@ rag_service = _load_local_service("rag_service")
 
 # Load the agent module by absolute path to avoid a stale/colliding `app` package.
 agentic_service = _load_local_service("agentic_service")
-
-# Replace HTTP client functions with direct service calls
-def fetch_json(base_url: str, path: str):
-    """Direct function calls instead of HTTP"""
-    # Map API paths to service functions
-    if path == "/dashboard/summary":
-        attr_summary = attrition_service.get_overall_attrition_summary()
-        eng_summary = engagement_service.get_overall_engagement_summary()
-        skills_summary = skill_gap_service.get_org_skill_gaps_summary()
-        avg_skill_gap_count = skill_gap_service.get_org_avg_skill_gap_count()
-        recs_summary = recommendation_service.get_recommendations_summary()
-        return {
-            "attrition": attr_summary,
-            "engagement": eng_summary,
-            "skills": skills_summary,
-            "avg_skill_gap_count": avg_skill_gap_count,
-            "recommendations": recs_summary,
-        }
-    elif path.startswith("/dashboard/attrition-by-department"):
-        return attrition_service.get_attrition_by_department()
-    elif path.startswith("/dashboard/skill-gaps"):
-        limit = int(path.split("=")[1]) if "=" in path else 100
-        return skill_gap_service.get_top_missing_skills(limit=limit)
-    elif path.startswith("/dashboard/recommendations"):
-        return recommendation_service.get_recommendations_summary()
-    return {}
-
-def fetch_employee(base_url: str, employee_id: int):
-    """Direct employee lookup instead of HTTP"""
-    return attrition_service.get_employee_intelligence(employee_id)
-
-def post_json(base_url: str, path: str, payload: dict):
-    """Direct service calls instead of HTTP"""
-    if path == "/rag/ask":
-        return rag_service.ask_question(payload.get("query"), payload.get("top_k", 3))
-    elif path == "/agent/workforce-check":
-        return agentic_service.run_workforce_check(payload.get("employee_id"), payload.get("user_role"))
-    return {}
 
 # No backend startup needed - everything runs in the same process now
 DEFAULT_API_URL = "direct"  # Flag to indicate direct function calls
@@ -378,7 +341,14 @@ with tab1:
                 else "They are **not** joined to the engagement survey."
             )
         )
-        st.caption("High-risk = attrition probability >= 0.40 (the model's chosen operating threshold). HIGH skill gap severity = 100+ employees missing that skill (MEDIUM 50-99, LOW <50).")
+        low_max_threshold, high_min_threshold = get_risk_thresholds()
+        st.caption(
+            f"Risk buckets: Low (< {low_max_threshold:.2f}), "
+            f"Medium ({low_max_threshold:.2f} to < {high_min_threshold:.2f}), "
+            f"High (>= {high_min_threshold:.2f}). "
+            f"Binary model alert threshold = {low_max_threshold:.2f} (Low vs. Medium+High). "
+            "HIGH skill gap severity = 100+ employees missing that skill (MEDIUM 50-99, LOW <50)."
+        )
 
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.markdown(f'<div class="kpi-card" style="background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 8px; padding: 15px; margin: 5px 0; text-align: center;"><div style="font-size: 24px;">👥</div><div style="font-size: 12px; color: #475569; margin-top: 5px;">Employees</div><div style="font-size: 24px; font-weight: bold; color: #0c4a6e; margin-top: 10px;">{kpi_employees:,}</div></div>', unsafe_allow_html=True)

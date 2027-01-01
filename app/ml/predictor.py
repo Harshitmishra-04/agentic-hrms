@@ -1,6 +1,18 @@
 import pandas as pd
 import numpy as np
-from app.ml.model_loader import load_pipeline
+from app.ml.model_loader import load_metadata, load_pipeline
+
+DEFAULT_LOW_MAX_THRESHOLD = 0.40
+DEFAULT_HIGH_MIN_THRESHOLD = 0.70
+
+
+def get_risk_thresholds() -> tuple[float, float]:
+    """Return authoritative (low_max, high_min) thresholds from model metadata."""
+    metadata = load_metadata() or {}
+    thresholds = metadata.get("risk_thresholds") or {}
+    low_max = float(thresholds.get("low_max", metadata.get("decision_threshold", DEFAULT_LOW_MAX_THRESHOLD)))
+    high_min = float(thresholds.get("high_min", DEFAULT_HIGH_MIN_THRESHOLD))
+    return low_max, high_min
 
 
 def predict_attrition_probabilities(employee_df: pd.DataFrame) -> pd.Series:
@@ -53,11 +65,13 @@ def predict_attrition_probability(employee_data: dict) -> float:
 
 def get_risk_bucket(probability: float) -> str:
     """
-    Returns the risk bucket for a given attrition probability.
+    Returns the risk bucket for a given attrition probability using the
+    authoritative thresholds from models/v1/metadata.json.
     """
-    if probability >= 0.70:
+    low_max, high_min = get_risk_thresholds()
+    if probability >= high_min:
         return "High"
-    elif probability >= 0.40:
+    elif probability >= low_max:
         return "Medium"
     else:
         return "Low"
