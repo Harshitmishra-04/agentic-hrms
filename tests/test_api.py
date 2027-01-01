@@ -1,21 +1,27 @@
-import json
 import pytest
 
+from app.db import db_session, models
 from app.security import auth
 
 
 @pytest.fixture
-def hr_auth_headers(client, monkeypatch):
-    users = {
-        "test_hr": {
-            "password_hash": auth.hash_password("test-hr-password", scheme="pbkdf2_sha256"),
-            "role": "hr_admin",
-        }
-    }
+def hr_auth_headers(client, test_db_factory, monkeypatch):
+    with db_session(test_db_factory) as s:
+        s.add(
+            models.User(
+                username="test_hr",
+                password_hash=auth.hash_password("test-hr-password", scheme="pbkdf2_sha256"),
+                role="hr_admin",
+                employee_id=None,
+                is_active=True,
+                token_version=0,
+            )
+        )
+        s.commit()
+
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("AUTH_SECRET_KEY", "test-api-signing-secret-with-at-least-32-chars!")
     monkeypatch.setenv("AUTH_TOKEN_TTL_SECONDS", "3600")
-    monkeypatch.setenv("AUTH_USERS_JSON", json.dumps(users))
     auth.default_login_rate_limiter.reset()
 
     resp = client.post(

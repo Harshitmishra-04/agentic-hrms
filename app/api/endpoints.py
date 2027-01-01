@@ -11,7 +11,7 @@ from app.security.auth import (
     AuthorizationError,
     Principal,
     RateLimitError,
-    authenticate_user,
+    authenticate_user_db,
     create_access_token,
     get_token_ttl_seconds,
 )
@@ -37,13 +37,17 @@ router = APIRouter()
 
 
 @router.post("/auth/login")
-def login(credentials: LoginRequest):
-    """Verify user credentials and issue a signed, time-limited bearer token."""
+def login(
+    credentials: LoginRequest,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Verify user credentials against the database and issue a signed bearer token."""
     logger = get_logger()
     try:
-        principal = authenticate_user(credentials.username, credentials.password)
+        principal = authenticate_user_db(db, credentials.username, credentials.password)
         token = create_access_token(principal)
         expires_in = get_token_ttl_seconds()
+        db.commit()
         logger.info("User authenticated successfully (role=%s)", principal.role)
         return {
             "access_token": token,

@@ -20,7 +20,11 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet, List, Optional
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 try:
     import bcrypt  # type: ignore
@@ -80,6 +84,7 @@ class Principal:
     employee_id: Optional[int] = None
     department: Optional[str] = None
     managed_employee_ids: FrozenSet[int] = field(default_factory=frozenset)
+    token_version: int = 0
 
     def to_public_dict(self) -> Dict[str, Any]:
         return {
@@ -89,6 +94,20 @@ class Principal:
             "department": self.department,
             "managed_employee_ids": sorted(self.managed_employee_ids),
         }
+
+
+def validate_password_strength(password: str) -> None:
+    """Enforce baseline password strength policy for newly created passwords."""
+    if not isinstance(password, str) or len(password) < 12:
+        raise ValueError("Password must be at least 12 characters long.")
+    if not any(ch.isupper() for ch in password):
+        raise ValueError("Password must include at least one uppercase letter.")
+    if not any(ch.islower() for ch in password):
+        raise ValueError("Password must include at least one lowercase letter.")
+    if not any(ch.isdigit() for ch in password):
+        raise ValueError("Password must include at least one digit.")
+    if not any(not ch.isalnum() for ch in password):
+        raise ValueError("Password must include at least one special character.")
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -165,8 +184,8 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
     return False
 
 
-# Precomputed dummy hash used to equalize work when a username does not exist.
-_DUMMY_HASH = hash_password(secrets.token_urlsafe(24), scheme="pbkdf2_sha256")
+# Precomputed dummy hash using the same default scheme as production passwords.
+_DUMMY_HASH = hash_password(secrets.token_urlsafe(24))
 
 
 def _get_app_env() -> str:
@@ -310,8 +329,16 @@ def authenticate_user(
     username: str,
     password: str,
     rate_limiter: Optional[LoginRateLimiter] = None,
+    *,
+    allow_legacy: bool = False,
 ) -> Principal:
-    """Verify credentials against AUTH_USERS_JSON and return a Principal."""
+    """Legacy AUTH_USERS_JSON authentication (restricted to non-production environments)."""
+    if not allow_legacy and _get_app_env() not in NON_PRODUCTION_ENVS:
+        raise AuthConfigError(
+            "AUTH_USERS_JSON authentication is disabled in production; "
+            "use database-backed authentication."
+        )
+
     limiter = rate_limiter if rate_limiter is not None else default_login_rate_limiter
     if not isinstance(username, str) or not isinstance(password, str):
         raise AuthenticationError(GENERIC_AUTH_ERROR)
@@ -343,6 +370,89 @@ def authenticate_user(
     )
 
 
+def _load_managed_employee_ids(db: Session, user_id: int, role: str) -> FrozenSet[int]:
+    if role != "manager":
+        return frozenset()
+    from app.db.models import ManagerEmployeeAssignment
+
+    rows = db.scalars(
+        select(ManagerEmployeeAssignment.employee_id).where(
+            ManagerEmployeeAssignment.manager_user_id == user_id
+        )
+    ).all()
+    return frozenset(int(emp_id) for emp_id in rows)
+
+
+def authenticate_user_db(
+    db: Session,
+    username: str,
+    password: str,
+    rate_limiter: Optional[LoginRateLimiter] = None,
+) -> Principal:
+    """Authenticate credentials against the PostgreSQL/SQLite `users` table."""
+    from app.db.models import User
+
+    limiter = rate_limiter if rate_limiter is not None else default_login_rate_limiter
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise AuthenticationError(GENERIC_AUTH_ERROR)
+
+    clean_user = username.strip()
+    if not clean_user or not password:
+        raise AuthenticationError(GENERIC_AUTH_ERROR)
+
+    limiter.check(clean_user)
+
+    user = db.scalars(select(User).where(User.username == clean_user)).first()
+    if user is None:
+        verify_password(password, _DUMMY_HASH)
+        limiter.record_failure(clean_user)
+        raise AuthenticationError(GENERIC_AUTH_ERROR)
+
+    password_ok = verify_password(password, user.password_hash)
+    if not password_ok or not user.is_active:
+        limiter.record_failure(clean_user)
+        raise AuthenticationError(GENERIC_AUTH_ERROR)
+
+    user.last_login_at = datetime.now(timezone.utc)
+    db.flush()
+    managed_ids = _load_managed_employee_ids(db, user.id, user.role)
+    limiter.record_success(clean_user)
+    return Principal(
+        username=user.username,
+        role=user.role,
+        employee_id=user.employee_id,
+        department=user.department,
+        managed_employee_ids=managed_ids,
+        token_version=int(user.token_version),
+    )
+
+
+def verify_access_token_db(db: Session, token: str) -> Principal:
+    """Validate token cryptographically AND against current database user state.
+
+    Rebuilds the Principal from current DB state so role/scope changes,
+    deactivations, and token_version increments take effect immediately.
+    """
+    from app.db.models import User
+
+    token_principal = verify_access_token(token)
+    user = db.scalars(select(User).where(User.username == token_principal.username)).first()
+    if user is None or not user.is_active:
+        raise AuthenticationError("Authentication token is no longer valid.")
+    if int(user.token_version) != int(token_principal.token_version):
+        raise AuthenticationError("Authentication token has been invalidated.")
+
+    managed_ids = _load_managed_employee_ids(db, user.id, user.role)
+    return Principal(
+        username=user.username,
+        role=user.role,
+        employee_id=user.employee_id,
+        department=user.department,
+        managed_employee_ids=managed_ids,
+        token_version=int(user.token_version),
+    )
+
+
 def create_access_token(
     principal: Principal,
     expires_in: Optional[int] = None,
@@ -359,6 +469,7 @@ def create_access_token(
         "employee_id": principal.employee_id,
         "department": principal.department,
         "managed_employee_ids": sorted(principal.managed_employee_ids),
+        "token_version": int(principal.token_version),
         "iat": now,
         "exp": now + int(ttl),
         "jti": secrets.token_hex(16),
@@ -446,10 +557,17 @@ def verify_access_token(token: str) -> Principal:
     if department is not None and not isinstance(department, str):
         raise AuthenticationError("Invalid authentication token.")
 
+    if "token_version" not in payload:
+        raise AuthenticationError("Invalid authentication token.")
+    tv_raw = payload["token_version"]
+    if not isinstance(tv_raw, int) or isinstance(tv_raw, bool) or tv_raw < 0:
+        raise AuthenticationError("Invalid authentication token.")
+
     return Principal(
         username=username.strip(),
         role=role,
         employee_id=employee_id,
         department=department.strip() if department else None,
         managed_employee_ids=managed_ids,
+        token_version=tv_raw,
     )

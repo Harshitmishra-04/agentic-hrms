@@ -228,7 +228,11 @@ div[data-testid="stVerticalBlock"] > div {
 """, unsafe_allow_html=True)
 
 # --- Authentication gate (runs before any protected UI or data access) ---
-current_principal = get_authenticated_principal(st.session_state)
+try:
+    current_principal = get_authenticated_principal(st.session_state)
+except DatabaseConfigError:
+    st.error("Database service is not configured. Contact an administrator.")
+    st.stop()
 if current_principal is None:
     st.title("Agentic HRMS — Sign In")
     st.caption("Authentication is required to access workforce intelligence features.")
@@ -240,6 +244,8 @@ if current_principal is None:
         try:
             login_session(st.session_state, login_username, login_password)
             st.rerun()
+        except DatabaseConfigError:
+            st.error("Database service is not configured. Contact an administrator.")
         except AuthConfigError:
             st.error("Authentication service is not configured. Contact an administrator.")
         except AuthenticationError as exc:
