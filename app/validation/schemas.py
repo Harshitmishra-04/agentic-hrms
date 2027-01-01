@@ -140,3 +140,71 @@ class AgentWorkflowRequest(BaseModel):
         default=None,
         description="Deprecated/ignored: role is derived from authenticated principal.",
     )
+
+
+class UserInviteRequest(BaseModel):
+    """Request body for POST /admin/users/invite."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    username: str = Field(..., min_length=1, max_length=128)
+    role: Literal["employee", "manager"]
+    email: Optional[str] = Field(default=None, max_length=255)
+    employee_id: Optional[int] = Field(default=None, gt=0)
+    department: Optional[str] = Field(default=None, max_length=128)
+    expires_in_hours: int = Field(default=72, ge=1, le=336)
+
+
+class UserUpdateRequest(BaseModel):
+    """Request body for PATCH /admin/users/{user_id}."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    email: Optional[str] = Field(default=None, max_length=255)
+    employee_id: Optional[int] = Field(default=None, gt=0)
+    department: Optional[str] = Field(default=None, max_length=128)
+    is_active: Optional[bool] = None
+
+
+class ManagerAssignmentRequest(BaseModel):
+    """Request body for POST /admin/users/{user_id}/assignments."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    employee_id: int = Field(..., gt=0)
+
+
+class AcceptInvitationRequest(BaseModel):
+    """Request body for POST /auth/invitations/accept."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(..., min_length=1, max_length=256)
+    password: str = Field(..., min_length=1, max_length=256)
+    username: Optional[str] = Field(default=None, max_length=128)
+
+
+class PasswordChangeRequest(BaseModel):
+    """Request body for POST /auth/password/change."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(..., min_length=1, max_length=256)
+    new_password: str = Field(..., min_length=1, max_length=256)
+
+
+class PasswordResetRequest(BaseModel):
+    """Request body for POST /admin/users/{user_id}/password-reset."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expires_in_hours: int = Field(default=1, ge=1, le=72)
+
+
+class PasswordResetCompleteRequest(BaseModel):
+    """Request body for POST /auth/password/reset/complete."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(..., min_length=1, max_length=256)
+    new_password: str = Field(..., min_length=1, max_length=256)

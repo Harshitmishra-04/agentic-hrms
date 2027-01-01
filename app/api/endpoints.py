@@ -1,6 +1,6 @@
-from typing import Annotated
+from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session
 
 from app.db.config import DatabaseConfigError
@@ -21,16 +21,31 @@ from app.security.rbac import (
     require_employee_access,
     require_permission,
 )
-from app.services import attrition_service, engagement_service, recommendation_service, skill_gap_service, rag_service, agentic_service
+from app.services import (
+    account_service,
+    agentic_service,
+    attrition_service,
+    engagement_service,
+    rag_service,
+    recommendation_service,
+    skill_gap_service,
+)
 from app.utils.logging_config import get_logger
 from app.validation.schemas import (
+    AcceptInvitationRequest,
+    AgentWorkflowRequest,
     AttritionPredictRequest,
     DashboardQuery,
     EmployeeLookupRequest,
-    SkillGapsQuery,
-    RAGQueryRequest,
-    AgentWorkflowRequest,
     LoginRequest,
+    ManagerAssignmentRequest,
+    PasswordChangeRequest,
+    PasswordResetCompleteRequest,
+    PasswordResetRequest,
+    RAGQueryRequest,
+    SkillGapsQuery,
+    UserInviteRequest,
+    UserUpdateRequest,
 )
 
 router = APIRouter()
@@ -294,3 +309,293 @@ def run_workforce_check(
     except Exception:
         logger.exception("Workforce check failed")
         raise HTTPException(status_code=500, detail="Internal server error.")
+
+
+# ---------------------------------------------------------------------------
+# Phase 4C: Account management, invitations, password change & reset APIs
+# ---------------------------------------------------------------------------
+
+
+def _raise_account_http_error(exc: Exception) -> None:
+    if isinstance(exc, AuthorizationError):
+        raise HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, AuthenticationError):
+        raise HTTPException(
+            status_code=401,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if isinstance(exc, account_service.AccountNotFoundError):
+        raise HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, account_service.AccountConflictError):
+        raise HTTPException(status_code=409, detail=str(exc))
+    if isinstance(
+        exc,
+        (
+            account_service.AccountValidationError,
+            account_service.InvalidAccountTokenError,
+            ValueError,
+        ),
+    ):
+        raise HTTPException(status_code=400, detail=str(exc))
+    raise exc
+
+
+@router.get("/admin/users")
+def admin_list_users(
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    role: Optional[str] = Query(default=None),
+    is_active: Optional[bool] = Query(default=None),
+):
+    """List user accounts with safe pagination (hr_admin only)."""
+    try:
+        return account_service.list_users_db(
+            db,
+            principal,
+            limit=limit,
+            offset=offset,
+            role=role,
+            is_active=is_active,
+        )
+    except Exception as exc:
+        _raise_account_http_error(exc)
+
+
+@router.get("/admin/users/{user_id}")
+def admin_get_user(
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+    user_id: int = Path(..., gt=0),
+):
+    """Retrieve a single user's safe account details (hr_admin only)."""
+    try:
+        return account_service.get_user_detail_db(db, principal, user_id)
+    except Exception as exc:
+        _raise_account_http_error(exc)
+
+
+@router.post("/admin/users/invite", status_code=201)
+def admin_invite_user(
+    payload: UserInviteRequest,
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Create an inactive employee/manager account and return its single-use invite token once."""
+    logger = get_logger()
+    try:
+        result = account_service.invite_user_db(
+            db,
+            principal,
+            username=payload.username,
+            role=payload.role,
+            email=payload.email,
+            employee_id=payload.employee_id,
+            department=payload.department,
+            expires_in_hours=payload.expires_in_hours,
+        )
+        db.commit()
+        logger.info("User invitation created (role=%s)", payload.role)
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
+
+
+@router.patch("/admin/users/{user_id}")
+def admin_update_user(
+    payload: UserUpdateRequest,
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+    user_id: int = Path(..., gt=0),
+):
+    """Update permitted attributes on a user account (hr_admin only; role immutable)."""
+    fields = payload.model_fields_set
+    try:
+        result = account_service.update_user_db(
+            db,
+            principal,
+            user_id,
+            email=payload.email if "email" in fields else account_service._UNSET,
+            employee_id=(
+                payload.employee_id if "employee_id" in fields else account_service._UNSET
+            ),
+            department=(
+                payload.department if "department" in fields else account_service._UNSET
+            ),
+            is_active=payload.is_active if "is_active" in fields else account_service._UNSET,
+        )
+        db.commit()
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
+
+
+@router.post("/admin/users/{user_id}/activate")
+def admin_activate_user(
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+    user_id: int = Path(..., gt=0),
+):
+    """Activate a user account (hr_admin only)."""
+    try:
+        result = account_service.set_user_active_db(db, principal, user_id, is_active=True)
+        db.commit()
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
+
+
+@router.post("/admin/users/{user_id}/deactivate")
+def admin_deactivate_user(
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+    user_id: int = Path(..., gt=0),
+):
+    """Deactivate a user account and revoke existing tokens (hr_admin only)."""
+    try:
+        result = account_service.set_user_active_db(db, principal, user_id, is_active=False)
+        db.commit()
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
+
+
+@router.post("/admin/users/{user_id}/assignments", status_code=201)
+def admin_assign_manager_employee(
+    payload: ManagerAssignmentRequest,
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+    user_id: int = Path(..., gt=0),
+):
+    """Assign an employee to a manager's visibility scope (hr_admin only)."""
+    try:
+        result = account_service.assign_manager_employee_db(
+            db,
+            principal,
+            manager_user_id=user_id,
+            employee_id=payload.employee_id,
+        )
+        db.commit()
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
+
+
+@router.delete("/admin/users/{user_id}/assignments/{employee_id}")
+def admin_remove_manager_employee(
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+    user_id: int = Path(..., gt=0),
+    employee_id: int = Path(..., gt=0),
+):
+    """Remove an employee from a manager's visibility scope (hr_admin only)."""
+    try:
+        result = account_service.remove_manager_employee_db(
+            db,
+            principal,
+            manager_user_id=user_id,
+            employee_id=employee_id,
+        )
+        db.commit()
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
+
+
+@router.post("/admin/users/{user_id}/password-reset", status_code=201)
+def admin_request_password_reset(
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+    user_id: int = Path(..., gt=0),
+    payload: Optional[PasswordResetRequest] = None,
+):
+    """Issue a single-use password reset token returned once to the HR Admin."""
+    logger = get_logger()
+    ttl_hours = payload.expires_in_hours if payload is not None else 1
+    try:
+        result = account_service.request_password_reset_db(
+            db,
+            principal,
+            user_id,
+            expires_in_hours=ttl_hours,
+        )
+        db.commit()
+        logger.info("Password reset token issued for user_id=%d", user_id)
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
+
+
+@router.post("/auth/invitations/accept")
+def accept_invitation(
+    payload: AcceptInvitationRequest,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Redeem a single-use invitation token, set password, and activate the account."""
+    logger = get_logger()
+    try:
+        result = account_service.accept_invitation_db(
+            db,
+            token=payload.token,
+            password=payload.password,
+            username=payload.username,
+        )
+        db.commit()
+        logger.info("Invitation accepted (role=%s)", result["role"])
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
+
+
+@router.post("/auth/password/change")
+def change_password(
+    payload: PasswordChangeRequest,
+    principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Change the authenticated user's password and invalidate existing tokens."""
+    logger = get_logger()
+    try:
+        result = account_service.change_password_db(
+            db,
+            principal,
+            current_password=payload.current_password,
+            new_password=payload.new_password,
+        )
+        db.commit()
+        logger.info("Password changed (role=%s)", principal.role)
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
+
+
+@router.post("/auth/password/reset/complete")
+def complete_password_reset(
+    payload: PasswordResetCompleteRequest,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Complete a password reset using a valid single-use reset token."""
+    logger = get_logger()
+    try:
+        result = account_service.complete_password_reset_db(
+            db,
+            token=payload.token,
+            new_password=payload.new_password,
+        )
+        db.commit()
+        logger.info("Password reset completed")
+        return result
+    except Exception as exc:
+        db.rollback()
+        _raise_account_http_error(exc)
