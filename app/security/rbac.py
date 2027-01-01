@@ -26,6 +26,7 @@ class Permission:
     RAG_ASK = "rag:ask"
     AGENT_WORKFORCE_CHECK = "agent:workforce_check"
     CAREER_SIMULATE = "career:simulate"
+    USERS_MANAGE = "users:manage"
 
 
 ROLE_PERMISSIONS: Dict[str, FrozenSet[str]] = {
@@ -37,6 +38,7 @@ ROLE_PERMISSIONS: Dict[str, FrozenSet[str]] = {
             Permission.RAG_ASK,
             Permission.AGENT_WORKFORCE_CHECK,
             Permission.CAREER_SIMULATE,
+            Permission.USERS_MANAGE,
         }
     ),
     "manager": frozenset(
