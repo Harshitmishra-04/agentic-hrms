@@ -8,6 +8,8 @@ from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 from typing_extensions import TypedDict
 
 # Import existing services
+from app.security.auth import Principal
+from app.security.rbac import TOOL_PERMISSIONS, require_employee_access
 from app.services import skill_gap_service, recommendation_service, attrition_service
 
 DEFAULT_MAX_ITERATIONS = 5
@@ -22,24 +24,18 @@ class AgentState(TypedDict, total=False):
 
 # Tool authorization layer - enforced OUTSIDE the LLM
 class ToolAuthorizer:
-    """Authorizes tool execution based on governance rules."""
-    
-    # Permission matrix: which roles can use which tools
-    PERMISSIONS = {
-        "get_employee_profile": ["hr_admin", "manager", "employee"],
-        "get_skills": ["hr_admin", "manager", "employee"],
-        "get_role_requirements": ["hr_admin", "manager"],
-        "calculate_skill_gap": ["hr_admin", "manager"],
-        "recommend_courses": ["hr_admin", "manager", "employee"],
-        "generate_learning_plan": ["hr_admin", "manager"],
-    }
-    
+    """Authorizes tool execution based on centralized RBAC rules."""
+
+    # Permission matrix sourced from app.security.rbac.TOOL_PERMISSIONS
+    PERMISSIONS = {tool_name: sorted(roles) for tool_name, roles in TOOL_PERMISSIONS.items()}
+
     @staticmethod
-    def authorize(tool_name: str, user_role: str = "hr_admin") -> bool:
+    def authorize(tool_name: str, user_role: str = "employee") -> bool:
         """Check if a user role is authorized to use a tool."""
-        if tool_name not in ToolAuthorizer.PERMISSIONS:
+        allowed = TOOL_PERMISSIONS.get(tool_name)
+        if not allowed:
             return False
-        return user_role in ToolAuthorizer.PERMISSIONS[tool_name]
+        return user_role in allowed
 
 # Tool implementations with inline authorization
 @tool
@@ -623,34 +619,50 @@ def _run_workforce_check_impl(employee_id: int, user_role: str = "hr_admin") -> 
         raise
 
 
-def run_workforce_check(employee_id: int, user_role: str = "hr_admin") -> Dict[str, Any]:
-    """Backward-compatible helper used by the Streamlit frontend."""
-    return _run_workforce_check_impl(employee_id, user_role)
+def run_workforce_check(
+    employee_id: int,
+    user_role: Optional[str] = None,
+    principal: Optional[Principal] = None,
+) -> Dict[str, Any]:
+    """Execute the governed workforce-check workflow.
+
+    When a verified `principal` is provided, the effective role is ALWAYS
+    derived from `principal.role` (ignoring any supplied `user_role`) and
+    employee-level access scope is enforced server-side.
+    """
+    if principal is not None:
+        require_employee_access(principal, employee_id)
+        effective_role = principal.role
+    else:
+        effective_role = user_role or "employee"
+    return _run_workforce_check_impl(employee_id, effective_role)
 
 def run_agentic_workflow(
     employee_id: int,
     query: str,
-    user_role: str = "hr_admin",
+    user_role: Optional[str] = None,
     max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    principal: Optional[Principal] = None,
 ) -> Dict[str, Any]:
     """
     Run the bounded agentic workflow for an employee query.
 
-    Args:
-        employee_id: The employee ID to analyze
-        query: The user's query
-        user_role: The role of the user making the request (for authorization)
-        max_iterations: Maximum number of agent/tool iterations allowed
-
-    Returns:
-        The final state with results
+    When `principal` is provided, role and employee scope are enforced from the
+    verified principal (ignoring any caller-supplied `user_role`). Without a
+    principal, execution fails closed to the least-privileged `employee` role.
     """
+    if principal is not None:
+        require_employee_access(principal, employee_id)
+        effective_role = principal.role
+    else:
+        effective_role = user_role or "employee"
+
     graph = get_agentic_graph()
 
     initial_state: AgentState = {
         "messages": [HumanMessage(content=query)],
         "employee_id": employee_id,
-        "context": {"user_role": user_role},
+        "context": {"user_role": effective_role},
         "iteration_count": 0,
         "max_iterations": max_iterations,
     }

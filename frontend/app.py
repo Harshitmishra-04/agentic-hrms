@@ -14,6 +14,23 @@ sys.path.insert(0, project_root)
 
 # Direct imports instead of HTTP calls
 from app.ml.predictor import get_risk_thresholds
+from app.security.auth import (
+    AuthConfigError,
+    AuthenticationError,
+    AuthorizationError,
+    Principal,
+)
+from app.security.rbac import (
+    Permission,
+    has_permission,
+    require_employee_access,
+    require_permission,
+)
+from app.security.session import (
+    get_authenticated_principal,
+    login_session,
+    logout_session,
+)
 from app.services import attrition_service, engagement_service, recommendation_service, skill_gap_service, rag_service, agentic_service
 
 
@@ -39,8 +56,9 @@ DEFAULT_API_URL = "direct"  # Flag to indicate direct function calls
 APP_RUNTIME_REVISION = "service-fix-2026-09-02"
 
 
-def fetch_json(base_url: str, path: str):
-    """Direct function calls instead of HTTP"""
+def fetch_json(base_url: str, path: str, principal: Principal):
+    """Direct function calls with server-side RBAC enforcement."""
+    require_permission(principal, Permission.DASHBOARD_READ)
     # Map API paths to service functions
     if path == "/dashboard/summary":
         attr_summary = attrition_service.get_overall_attrition_summary()
@@ -65,26 +83,32 @@ def fetch_json(base_url: str, path: str):
     return {}
 
 
-def fetch_employee(base_url: str, employee_id: int):
-    """Direct employee lookup instead of HTTP"""
-    return attrition_service.get_employee_intelligence(employee_id)
+def fetch_employee(base_url: str, employee_id: int, principal: Principal):
+    """Direct employee lookup with server-side permission and scope checks."""
+    require_permission(principal, Permission.EMPLOYEE_READ)
+    require_employee_access(principal, int(employee_id))
+    return attrition_service.get_employee_intelligence(int(employee_id))
 
 
-def post_json(base_url: str, path: str, payload: dict):
-    """Direct service calls instead of HTTP"""
+def post_json(base_url: str, path: str, payload: dict, principal: Principal):
+    """Direct service calls with server-side RBAC enforcement."""
     if path == "/rag/ask":
+        require_permission(principal, Permission.RAG_ASK)
         ask = getattr(rag_service, "ask_question", None)
         if ask is None:
             ask = rag_service.get_rag_service().ask
         return ask(payload.get("query"), top_k=payload.get("top_k", 3))
     elif path == "/agent/workforce-check":
+        require_permission(principal, Permission.AGENT_WORKFORCE_CHECK)
+        emp_id = int(payload.get("employee_id"))
+        require_employee_access(principal, emp_id)
         run_check = getattr(agentic_service, "run_workforce_check", None)
         if run_check is None:
             raise RuntimeError(
                 "The deployed agentic_service.py is outdated. "
                 "Reboot Streamlit after pulling the latest main revision."
             )
-        return run_check(payload.get("employee_id"), payload.get("user_role"))
+        return run_check(emp_id, principal=principal)
     return {}
 
 def onet_basic_skill_names() -> set[str]:
@@ -114,14 +138,13 @@ def split_gaps_by_onet_family(gaps: list[dict], basic_names: set[str]) -> tuple[
     return gaps_df.loc[is_basic].copy(), gaps_df.loc[~is_basic].copy()
 
 
-def build_org_gap_analytics() -> pd.DataFrame:
+def build_org_gap_analytics(principal: Principal) -> pd.DataFrame:
     """Return org-wide skill demand vs availability by skill.
 
-    Required = number of employees whose mapped role includes the skill.
-    Available = number of employees who already have the skill in employee_skills.csv.
-    Gap = Required - Available, with a simple hiring/reskilling split heuristic:
-    60% of the gap should be reskilled internally and 40% hired externally.
+    Requires DASHBOARD_READ permission so unauthorized roles cannot read
+    organization-wide skill gap analytics through this helper.
     """
+    require_permission(principal, Permission.DASHBOARD_READ)
     emp_skills_path = os.path.join("data", "processed", "employee_skills.csv")
     emp_gaps_path = os.path.join("data", "processed", "employee_skill_gaps.csv")
     role_skills_path = os.path.join("data", "processed", "role_skills.csv")
@@ -173,7 +196,9 @@ def get_employee_current_role(employee_id: int) -> tuple[str | None, str | None,
     return current_role, onet_soc_code, str(onet_soc_code)
 
 
-def compute_target_role_readiness(employee_id: int, target_onet: str) -> dict:
+def compute_target_role_readiness(employee_id: int, target_onet: str, principal: Principal) -> dict:
+    require_permission(principal, Permission.CAREER_SIMULATE)
+    require_employee_access(principal, int(employee_id))
     emp_skills_path = os.path.join("data", "processed", "employee_skills.csv")
     role_skills_path = os.path.join("data", "processed", "role_skills.csv")
     role_reference_path = os.path.join("data", "processed", "role_reference.csv")
@@ -264,21 +289,58 @@ div[data-testid="stVerticalBlock"] > div {
 </style>
 """, unsafe_allow_html=True)
 
+# --- Authentication gate (runs before any protected UI or data access) ---
+current_principal = get_authenticated_principal(st.session_state)
+if current_principal is None:
+    st.title("Agentic HRMS — Sign In")
+    st.caption("Authentication is required to access workforce intelligence features.")
+    with st.form("login_form"):
+        login_username = st.text_input("Username")
+        login_password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign in", type="primary")
+    if submitted:
+        try:
+            login_session(st.session_state, login_username, login_password)
+            st.rerun()
+        except AuthConfigError:
+            st.error("Authentication service is not configured. Contact an administrator.")
+        except AuthenticationError as exc:
+            st.error(str(exc))
+    st.stop()
+
+with st.sidebar:
+    st.caption(f"Signed in as **{current_principal.username}**")
+    st.caption(f"Role: `{current_principal.role}`")
+    if current_principal.employee_id is not None:
+        st.caption(f"Employee ID: `{current_principal.employee_id}`")
+    if st.button("Log out"):
+        logout_session(st.session_state)
+        st.rerun()
+    st.divider()
+
 st.title("Workforce Intelligence Dashboard")
-st.caption("Live view of attrition risk, skill gaps, and course recommendations via the FastAPI backend.")
+st.caption("Authenticated workforce intelligence view with server-side RBAC enforcement.")
 tab1, tab2, tab3, tab4 = st.tabs(["Dashboard", "Ask HR Policy", "Workforce Intelligence Agent", "Career Path Simulation"])
 
 with tab1:
+    _can_view_dashboard = has_permission(current_principal, Permission.DASHBOARD_READ)
+    if not _can_view_dashboard:
+        st.warning("Your role does not have permission to view organization-wide dashboards.")
+        if has_permission(current_principal, Permission.EMPLOYEE_READ) and current_principal.employee_id is not None:
+            st.info(f"You can view your own employee record (ID: {current_principal.employee_id}) in the Agent or Career Path tabs.")
     with st.sidebar:
         st.header("⚙️ Controls")
         st.caption("Backend services run directly in this process (Streamlit Cloud compatible).")
 
     try:
-        summary = fetch_json(DEFAULT_API_URL, "/dashboard/summary")
-        dept_rows = fetch_json(DEFAULT_API_URL, "/dashboard/attrition-by-department")
-        skill_payload = fetch_json(DEFAULT_API_URL, "/dashboard/skill-gaps?limit=100")
-        recs_payload = fetch_json(DEFAULT_API_URL, "/dashboard/recommendations")
-        
+        if _can_view_dashboard:
+            summary = fetch_json(DEFAULT_API_URL, "/dashboard/summary", current_principal)
+            dept_rows = fetch_json(DEFAULT_API_URL, "/dashboard/attrition-by-department", current_principal)
+            skill_payload = fetch_json(DEFAULT_API_URL, "/dashboard/skill-gaps?limit=100", current_principal)
+            recs_payload = fetch_json(DEFAULT_API_URL, "/dashboard/recommendations", current_principal)
+        else:
+            summary, dept_rows, skill_payload, recs_payload = {}, [], [], {}
+
         # Ensure data types are correct
         if not isinstance(summary, dict):
             summary = {}
@@ -288,12 +350,14 @@ with tab1:
             skill_payload = []
         if not isinstance(recs_payload, dict):
             recs_payload = {}
-            
+
+    except AuthorizationError as exc:
+        st.warning(str(exc))
+        summary, dept_rows, skill_payload, recs_payload = {}, [], [], {}
     except Exception as exc:
         st.error(
             f"Error loading dashboard data: {exc}"
         )
-        st.code(str(exc))
         st.stop()
 
     dept_df = pd.DataFrame(dept_rows)
@@ -436,7 +500,10 @@ with tab1:
                     "The 60% / 40% split suggests 60% of the gap should be addressed via internal reskilling "
                     "and 40% via external hiring."
                 )
-            org_gap_df = build_org_gap_analytics()
+            if _can_view_dashboard:
+                org_gap_df = build_org_gap_analytics(current_principal)
+            else:
+                org_gap_df = pd.DataFrame()
             if org_gap_df.empty:
                 st.info("No org-wide gap data returned.")
             else:
@@ -488,7 +555,10 @@ with tab1:
 
         if load_profile:
             try:
-                record = fetch_employee(DEFAULT_API_URL, int(employee_id))
+                record = fetch_employee(DEFAULT_API_URL, int(employee_id), current_principal)
+            except AuthorizationError as exc:
+                st.error(str(exc))
+                record = None
             except Exception as exc:
                 st.error(f"Employee lookup failed: {exc}")
                 record = None
@@ -704,7 +774,7 @@ with tab2:
         else:
             try:
                 with st.spinner("🔍 Retrieving policies... This may take a few seconds."):
-                    result = post_json(DEFAULT_API_URL, "/rag/ask", {"query": rag_query, "top_k": top_k})
+                    result = post_json(DEFAULT_API_URL, "/rag/ask", {"query": rag_query, "top_k": top_k}, current_principal)
                 
                 st.subheader("Answer")
                 answer = result.get("answer", "No answer generated.")
@@ -770,14 +840,26 @@ with tab4:
 
     sim_col1, sim_col2 = st.columns(2)
     with sim_col1:
-        sim_employee_id = st.number_input("Employee ID", min_value=1, step=1, value=1, key="sim_employee_id")
+        if current_principal.role == "employee" and current_principal.employee_id is not None:
+            sim_employee_id = int(current_principal.employee_id)
+            st.number_input("Employee ID", min_value=1, step=1, value=sim_employee_id, key="sim_employee_id", disabled=True)
+        else:
+            sim_employee_id = st.number_input("Employee ID", min_value=1, step=1, value=1, key="sim_employee_id")
     with sim_col2:
         sim_target_title = st.selectbox("Target role", role_options["role_title"].tolist(), index=role_options["role_title"].tolist().index("Sales Engineers") if "Sales Engineers" in role_options["role_title"].tolist() else 0)
 
     sim_target_onet = role_options.loc[role_options["role_title"] == sim_target_title, "onet_soc_code"].iloc[0]
     if st.button("Run career path simulation", type="primary"):
-        result = compute_target_role_readiness(int(sim_employee_id), str(sim_target_onet))
-        if "error" in result:
+        try:
+            require_permission(current_principal, Permission.CAREER_SIMULATE)
+            require_employee_access(current_principal, int(sim_employee_id))
+            result = compute_target_role_readiness(int(sim_employee_id), str(sim_target_onet), current_principal)
+        except AuthorizationError as exc:
+            st.error(str(exc))
+            result = None
+        if result is None:
+            pass
+        elif "error" in result:
             st.error(result["error"])
         else:
             st.subheader(f"Target role: {result['target_role']} ({result['target_onet']})")
@@ -838,16 +920,22 @@ with tab3:
     
     agent_col1, agent_col2 = st.columns(2)
     with agent_col1:
-        agent_employee_id = st.number_input("Employee ID", min_value=1, step=1, value=1, key="agent_employee_id")
+        if current_principal.role == "employee" and current_principal.employee_id is not None:
+            agent_employee_id = int(current_principal.employee_id)
+            st.number_input("Employee ID", min_value=1, step=1, value=agent_employee_id, key="agent_employee_id", disabled=True)
+        else:
+            agent_employee_id = st.number_input("Employee ID", min_value=1, step=1, value=1, key="agent_employee_id")
     with agent_col2:
-        agent_user_role = st.selectbox("Your role", ["hr_admin", "manager", "employee"])
+        st.text_input("Authenticated role (server-verified)", value=current_principal.role, disabled=True)
     
     if st.button("Run Workforce Check", type="primary"):
         try:
-            result = post_json(DEFAULT_API_URL, "/agent/workforce-check", {
-                "employee_id": agent_employee_id,
-                "user_role": agent_user_role
-            })
+            result = post_json(
+                DEFAULT_API_URL,
+                "/agent/workforce-check",
+                {"employee_id": int(agent_employee_id)},
+                current_principal,
+            )
             
             st.subheader("Workflow Summary")
             summary = result.get("summary", {})

@@ -117,10 +117,26 @@ class RAGQueryRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=10, description="Number of relevant documents to retrieve")
 
 
+class LoginRequest(BaseModel):
+    """Request body for POST /auth/login."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    username: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
 class AgentWorkflowRequest(BaseModel):
-    """Request body for POST /agent/workforce-check."""
+    """Request body for POST /agent/workforce-check.
+
+    Any client-supplied user_role is ignored server-side; the role is always
+    derived from the verified authentication token.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     employee_id: int = Field(..., gt=0, description="Employee ID to analyze")
-    user_role: Literal["hr_admin", "manager", "employee"] = Field(..., description="User role for authorization check")
+    user_role: Optional[str] = Field(
+        default=None,
+        description="Deprecated/ignored: role is derived from authenticated principal.",
+    )
