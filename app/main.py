@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.endpoints import router
+from app.db.config import DatabaseConfigError
 from app.security.auth import get_cors_allowed_origins
 from app.utils.logging_config import get_logger, setup_logging
 
@@ -48,6 +49,17 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         exc.errors(),
     )
     return JSONResponse(status_code=400, content={"detail": exc.errors()})
+
+
+@app.exception_handler(DatabaseConfigError)
+async def database_config_exception_handler(request: Request, _exc: DatabaseConfigError):
+    """Fail closed with HTTP 503 without leaking database configuration details."""
+    logger = get_logger()
+    logger.error("Database configuration error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database service is not configured."},
+    )
 
 
 @app.get("/")

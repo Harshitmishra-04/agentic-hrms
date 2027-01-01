@@ -619,6 +619,207 @@ def _run_workforce_check_impl(employee_id: int, user_role: str = "hr_admin") -> 
         raise
 
 
+def run_workforce_check_db(
+    employee_id: int,
+    principal: Principal,
+    db: Any,
+) -> Dict[str, Any]:
+    """Execute the 5-step governed workforce check backed by SQLAlchemy repositories.
+
+    Role and employee-level scope are ALWAYS derived from `principal`.
+    """
+    from app.repositories import course_repo, employee_repo, skill_repo
+
+    require_employee_access(principal, employee_id)
+    effective_role = principal.role
+    trace = []
+
+    def _blocked(step_num: int, tool_name: str) -> Dict[str, Any]:
+        return {
+            "step": step_num,
+            "tool": tool_name,
+            "inputs": {"employee_id": employee_id, "user_role": effective_role},
+            "status": "blocked",
+            "blocked_reason": (
+                f"User role '{effective_role}' is not authorized to use tool '{tool_name}'"
+            ),
+        }
+
+    # Step 1: get_employee_profile
+    if ToolAuthorizer.authorize("get_employee_profile", effective_role):
+        try:
+            profile = attrition_service.get_employee_intelligence_db(db, employee_id, principal)
+            output = profile if profile is not None else {"error": f"Employee {employee_id} not found"}
+            trace.append({
+                "step": 1,
+                "tool": "get_employee_profile",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "success",
+                "output": output,
+            })
+        except Exception:
+            trace.append({
+                "step": 1,
+                "tool": "get_employee_profile",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "error",
+                "error": "Internal step error.",
+            })
+    else:
+        trace.append(_blocked(1, "get_employee_profile"))
+
+    # Step 2: get_skills
+    if ToolAuthorizer.authorize("get_skills", effective_role):
+        try:
+            skills = skill_repo.get_employee_skills(db, employee_id, principal)
+            if not skills:
+                output = {"error": f"No skills found for employee {employee_id}"}
+            else:
+                output = {
+                    "employee_id": employee_id,
+                    "skills": [s.skill.name for s in skills],
+                    "skill_count": len(skills),
+                }
+            trace.append({
+                "step": 2,
+                "tool": "get_skills",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "success",
+                "output": output,
+            })
+        except Exception:
+            trace.append({
+                "step": 2,
+                "tool": "get_skills",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "error",
+                "error": "Internal step error.",
+            })
+    else:
+        trace.append(_blocked(2, "get_skills"))
+
+    # Step 3: calculate_skill_gap
+    gaps_data = None
+    if ToolAuthorizer.authorize("calculate_skill_gap", effective_role):
+        try:
+            gaps = skill_repo.get_employee_skill_gaps(db, employee_id, principal)
+            if not gaps:
+                output = {"error": f"No skill gaps found for employee {employee_id}"}
+            else:
+                avg_imp = sum(float(g.importance_score) for g in gaps) / len(gaps)
+                gaps_data = {
+                    "employee_id": employee_id,
+                    "missing_skills": [g.skill.name for g in gaps],
+                    "gap_count": len(gaps),
+                    "avg_importance": avg_imp,
+                }
+                output = gaps_data
+            trace.append({
+                "step": 3,
+                "tool": "calculate_skill_gap",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "success",
+                "output": output,
+            })
+        except Exception:
+            trace.append({
+                "step": 3,
+                "tool": "calculate_skill_gap",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "error",
+                "error": "Internal step error.",
+            })
+    else:
+        trace.append(_blocked(3, "calculate_skill_gap"))
+
+    # Step 4: recommend_courses
+    recs_data = None
+    if ToolAuthorizer.authorize("recommend_courses", effective_role):
+        try:
+            recs = course_repo.get_employee_recommendations(db, employee_id, principal)
+            if not recs:
+                output = {"error": f"No recommendations found for employee {employee_id}"}
+            else:
+                recs_data = {
+                    "employee_id": employee_id,
+                    "recommendations": [
+                        {
+                            "rank": r.rank,
+                            "course": r.course.course_title,
+                            "target_skill": r.target_skill,
+                            "cosine_score": float(r.cosine_score),
+                        }
+                        for r in recs
+                    ],
+                }
+                output = recs_data
+            trace.append({
+                "step": 4,
+                "tool": "recommend_courses",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "success",
+                "output": output,
+            })
+        except Exception:
+            trace.append({
+                "step": 4,
+                "tool": "recommend_courses",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "error",
+                "error": "Internal step error.",
+            })
+    else:
+        trace.append(_blocked(4, "recommend_courses"))
+
+    # Step 5: generate_learning_plan
+    if ToolAuthorizer.authorize("generate_learning_plan", effective_role):
+        try:
+            if gaps_data is None:
+                output = {"error": f"No skill gaps found for employee {employee_id}"}
+            elif recs_data is None:
+                output = {"error": f"No recommendations found for employee {employee_id}"}
+            else:
+                output = {
+                    "employee_id": employee_id,
+                    "priority_gaps": gaps_data["missing_skills"][:5],
+                    "recommended_courses": recs_data["recommendations"],
+                    "estimated_completion_weeks": len(recs_data["recommendations"]) * 2,
+                    "plan_summary": (
+                        f"Focus on closing {gaps_data['gap_count']} skill gaps through "
+                        f"{len(recs_data['recommendations'])} recommended courses"
+                    ),
+                }
+            trace.append({
+                "step": 5,
+                "tool": "generate_learning_plan",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "success",
+                "output": output,
+            })
+        except Exception:
+            trace.append({
+                "step": 5,
+                "tool": "generate_learning_plan",
+                "inputs": {"employee_id": employee_id, "user_role": effective_role},
+                "status": "error",
+                "error": "Internal step error.",
+            })
+    else:
+        trace.append(_blocked(5, "generate_learning_plan"))
+
+    return {
+        "employee_id": employee_id,
+        "user_role": effective_role,
+        "trace": trace,
+        "summary": {
+            "total_steps": 5,
+            "successful_steps": len([s for s in trace if s["status"] == "success"]),
+            "blocked_steps": len([s for s in trace if s["status"] == "blocked"]),
+            "error_steps": len([s for s in trace if s["status"] == "error"]),
+        },
+    }
+
+
 def run_workforce_check(
     employee_id: int,
     user_role: Optional[str] = None,

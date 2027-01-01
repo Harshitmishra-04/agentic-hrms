@@ -69,10 +69,10 @@ def test_employee_lookup_status_codes(client, hr_auth_headers):
 def test_workforce_check_exception_returns_500_without_name_error(client, monkeypatch, hr_auth_headers):
     from app.api import endpoints
 
-    def boom(_employee_id, _user_role=None, principal=None):
+    def boom(_employee_id, principal=None, db=None):
         raise RuntimeError("simulated workflow failure")
 
-    monkeypatch.setattr(endpoints.agentic_service, "run_workforce_check", boom)
+    monkeypatch.setattr(endpoints.agentic_service, "run_workforce_check_db", boom)
     response = client.post(
         "/agent/workforce-check",
         json={"employee_id": 1, "user_role": "hr_admin"},

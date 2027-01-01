@@ -1,7 +1,10 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path
+from sqlalchemy.orm import Session
 
+from app.db.config import DatabaseConfigError
+from app.db.session import get_db
 from app.security.auth import (
     AuthConfigError,
     AuthenticationError,
@@ -81,6 +84,7 @@ def logout(principal: Annotated[Principal, Depends(get_current_principal)]):
 def predict_attrition(
     employee_data: AttritionPredictRequest,
     principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
 ):
     """
     Predicts attrition probability and risk bucket for a raw employee record.
@@ -98,10 +102,15 @@ def predict_attrition(
         employee_data.EmployeeNumber,
     )
     try:
-        result = attrition_service.predict_single_employee(
-            employee_data.model_dump(by_alias=True, exclude_none=True)
+        result = attrition_service.predict_single_employee_db(
+            db,
+            principal,
+            employee_data.model_dump(by_alias=True, exclude_none=True),
         )
         return result
+    except DatabaseConfigError:
+        logger.exception("Database configuration error")
+        raise HTTPException(status_code=503, detail="Database service is not configured.")
     except Exception:
         logger.exception("Attrition prediction failed")
         raise HTTPException(status_code=500, detail="Internal server error.")
@@ -111,20 +120,30 @@ def predict_attrition(
 def get_dashboard_summary(
     _query: Annotated[DashboardQuery, Depends()],
     principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
 ):
     """
     Retrieves high-level summary statistics across attrition, engagement, and skill gaps.
+    Attrition and isolated survey engagement sections are restricted to hr_admin.
     """
     try:
         require_permission(principal, Permission.DASHBOARD_READ)
     except AuthorizationError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
-    attr_summary = attrition_service.get_overall_attrition_summary()
-    eng_summary = engagement_service.get_overall_engagement_summary()
-    skills_summary = skill_gap_service.get_org_skill_gaps_summary()
-    avg_skill_gap_count = skill_gap_service.get_org_avg_skill_gap_count()
-    recs_summary = recommendation_service.get_recommendations_summary()
+    try:
+        attr_summary = attrition_service.get_overall_attrition_summary_db(db, principal)
+    except AuthorizationError:
+        attr_summary = {}
+
+    try:
+        eng_summary = engagement_service.get_overall_engagement_summary_db(db, principal)
+    except AuthorizationError:
+        eng_summary = {}
+
+    skills_summary = skill_gap_service.get_org_skill_gaps_summary_db(db, principal)
+    avg_skill_gap_count = skill_gap_service.get_org_avg_skill_gap_count_db(db, principal)
+    recs_summary = recommendation_service.get_recommendations_summary_db(db, principal)
 
     return {
         "attrition": attr_summary,
@@ -138,21 +157,23 @@ def get_dashboard_summary(
 def get_department_attrition(
     _query: Annotated[DashboardQuery, Depends()],
     principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
 ):
     """
-    Retrieves department-level attrition statistics and risk distributions.
+    Retrieves department-level attrition statistics and risk distributions (hr_admin only).
     """
     try:
         require_permission(principal, Permission.DASHBOARD_READ)
+        return attrition_service.get_attrition_by_department_db(db, principal)
     except AuthorizationError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
-    return attrition_service.get_attrition_by_department()
 
 
 @router.get("/dashboard/skill-gaps")
 def get_skill_gaps(
     query: Annotated[SkillGapsQuery, Depends()],
     principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
 ):
     """
     Retrieves organization-wide skill gap summary and the top missing skills.
@@ -162,8 +183,8 @@ def get_skill_gaps(
     except AuthorizationError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
-    summary = skill_gap_service.get_org_skill_gaps_summary()
-    top_skills = skill_gap_service.get_top_missing_skills(limit=query.limit)
+    summary = skill_gap_service.get_org_skill_gaps_summary_db(db, principal)
+    top_skills = skill_gap_service.get_top_missing_skills_db(db, principal, limit=query.limit)
     return {
         "summary": summary,
         "top_missing_skills": top_skills,
@@ -174,6 +195,7 @@ def get_skill_gaps(
 def get_recommendations(
     _query: Annotated[DashboardQuery, Depends()],
     principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
 ):
     """
     Retrieves the course catalog and distribution counts for recommended courses.
@@ -183,8 +205,8 @@ def get_recommendations(
     except AuthorizationError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
-    catalog = recommendation_service.get_course_catalog()
-    summary = recommendation_service.get_recommendations_summary()
+    catalog = recommendation_service.get_course_catalog_db(db, principal)
+    summary = recommendation_service.get_recommendations_summary_db(db, principal)
     return {
         "catalog": catalog,
         "summary": summary,
@@ -195,6 +217,7 @@ def get_recommendations(
 def get_employee_record(
     employee_id: Annotated[int, Path(gt=0)],
     principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
 ):
     """
     Retrieves the master analytical record for a specific employee ID,
@@ -207,7 +230,7 @@ def get_employee_record(
         raise HTTPException(status_code=403, detail=str(exc))
 
     params = EmployeeLookupRequest(employee_id=employee_id)
-    record = attrition_service.get_employee_intelligence(params.employee_id)
+    record = attrition_service.get_employee_intelligence_db(db, params.employee_id, principal)
     if record is None:
         raise HTTPException(status_code=404, detail=f"Employee ID {employee_id} not found.")
     return record
@@ -241,9 +264,10 @@ def ask_rag_question(
 def run_workforce_check(
     request: AgentWorkflowRequest,
     principal: Annotated[Principal, Depends(get_current_principal)],
+    db: Annotated[Session, Depends(get_db)],
 ):
     """
-    Runs a 5-step tool sequence for workforce intelligence.
+    Runs a 5-step tool sequence for workforce intelligence backed by SQLAlchemy repositories.
 
     The caller's role is ALWAYS derived from the verified authentication token
     (any client-supplied user_role field is ignored).
@@ -256,9 +280,10 @@ def run_workforce_check(
 
     logger = get_logger()
     try:
-        return agentic_service.run_workforce_check(
+        return agentic_service.run_workforce_check_db(
             request.employee_id,
             principal=principal,
+            db=db,
         )
     except AuthorizationError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
