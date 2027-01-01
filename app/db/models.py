@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     Float,
@@ -20,6 +21,8 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -332,3 +335,122 @@ class SurveyPerformanceRecord(Base):
     engagement_record: Mapped["SurveyEngagementRecord"] = relationship(
         back_populates="performance_record"
     )
+
+
+class User(Base):
+    """Database-backed HRMS user identity (Phase 4A schema only)."""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    email: Mapped[Optional[str]] = mapped_column(String(255), unique=True, index=True, nullable=True)
+    password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    employee_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("employees.employee_id", ondelete="SET NULL"),
+        unique=True,
+        index=True,
+        nullable=True,
+    )
+    department: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    token_version: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+    last_login_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('hr_admin', 'manager', 'employee')",
+            name="valid_user_role",
+        ),
+        CheckConstraint(
+            "token_version >= 0",
+            name="non_negative_token_version",
+        ),
+    )
+
+    manager_assignments: Mapped[List["ManagerEmployeeAssignment"]] = relationship(
+        back_populates="manager_user", cascade="all, delete-orphan"
+    )
+    account_tokens: Mapped[List["AccountToken"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+
+
+class ManagerEmployeeAssignment(Base):
+    """Explicit manager-to-employee visibility scope assignments."""
+
+    __tablename__ = "manager_employee_assignments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    manager_user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    employee_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("employees.employee_id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "manager_user_id",
+            "employee_id",
+            name="uq_manager_emp_assignment_pair",
+        ),
+    )
+
+    manager_user: Mapped["User"] = relationship(back_populates="manager_assignments")
+
+
+class AccountToken(Base):
+    """Hashed single-use invite and password-reset tokens (never store raw tokens)."""
+
+    __tablename__ = "account_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    purpose: Mapped[str] = mapped_column(String(16), index=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "purpose IN ('invite', 'reset')",
+            name="valid_token_purpose",
+        ),
+    )
+
+    user: Mapped["User"] = relationship(back_populates="account_tokens")
