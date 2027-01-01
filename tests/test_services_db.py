@@ -1,4 +1,3 @@
-import json
 import pytest
 
 from app.db import DatabaseConfigError, db_session, get_database_config, models
@@ -80,18 +79,23 @@ def test_workforce_check_db_enforces_roles_and_scope(test_db_factory):
             agentic_service.run_workforce_check_db(2, EMP, db)
 
 
-def test_manager_dashboard_summary_hides_attrition_and_survey(client, monkeypatch):
-    users = {
-        "mgr_dash": {
-            "password_hash": auth.hash_password("mgr-pass-123", scheme="pbkdf2_sha256"),
-            "role": "manager",
-            "employee_id": 2,
-            "managed_employee_ids": [1],
-        }
-    }
+def test_manager_dashboard_summary_hides_attrition_and_survey(client, test_db_factory, monkeypatch):
+    with db_session(test_db_factory) as s:
+        mgr = models.User(
+            username="mgr_dash",
+            password_hash=auth.hash_password("mgr-pass-123", scheme="pbkdf2_sha256"),
+            role="manager",
+            employee_id=2,
+            is_active=True,
+            token_version=0,
+        )
+        s.add(mgr)
+        s.flush()
+        s.add(models.ManagerEmployeeAssignment(manager_user_id=mgr.id, employee_id=1))
+        s.commit()
+
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("AUTH_SECRET_KEY", "test-secret-for-phase-3e-manager-check-32+!")
-    monkeypatch.setenv("AUTH_USERS_JSON", json.dumps(users))
     auth.default_login_rate_limiter.reset()
 
     tok = client.post("/auth/login", json={"username": "mgr_dash", "password": "mgr-pass-123"}).json()["access_token"]
@@ -115,17 +119,22 @@ def test_production_missing_db_url_fails_closed(monkeypatch):
         get_database_config()
 
 
-def test_employee_blocked_from_all_dashboard_endpoints(client, monkeypatch):
-    users = {
-        "emp_dash": {
-            "password_hash": auth.hash_password("emp-pass-123", scheme="pbkdf2_sha256"),
-            "role": "employee",
-            "employee_id": 1,
-        }
-    }
+def test_employee_blocked_from_all_dashboard_endpoints(client, test_db_factory, monkeypatch):
+    with db_session(test_db_factory) as s:
+        s.add(
+            models.User(
+                username="emp_dash",
+                password_hash=auth.hash_password("emp-pass-123", scheme="pbkdf2_sha256"),
+                role="employee",
+                employee_id=1,
+                is_active=True,
+                token_version=0,
+            )
+        )
+        s.commit()
+
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("AUTH_SECRET_KEY", "test-secret-for-phase-3e-employee-check-32+!")
-    monkeypatch.setenv("AUTH_USERS_JSON", json.dumps(users))
     auth.default_login_rate_limiter.reset()
 
     tok = client.post("/auth/login", json={"username": "emp_dash", "password": "emp-pass-123"}).json()["access_token"]
@@ -177,21 +186,15 @@ def test_api_returns_503_on_database_config_error(monkeypatch):
     def broken_db():
         raise DatabaseConfigError("DATABASE_URL is required (secret-never-shown)")
 
-    users = {
-        "hr_503": {
-            "password_hash": auth.hash_password("hr-pass-123", scheme="pbkdf2_sha256"),
-            "role": "hr_admin",
-        }
-    }
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("AUTH_SECRET_KEY", "test-secret-for-phase-3e-503-check-32+!")
-    monkeypatch.setenv("AUTH_USERS_JSON", json.dumps(users))
     auth.default_login_rate_limiter.reset()
+
+    tok = auth.create_access_token(auth.Principal(username="hr_503", role="hr_admin"))
 
     app.dependency_overrides[get_db] = broken_db
     try:
         with TestClient(app) as c:
-            tok = c.post("/auth/login", json={"username": "hr_503", "password": "hr-pass-123"}).json()["access_token"]
             resp = c.get("/dashboard/summary", headers={"Authorization": f"Bearer {tok}"})
             assert resp.status_code == 503
             assert resp.json()["detail"] == "Database service is not configured."

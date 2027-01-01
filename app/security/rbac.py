@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from typing import Dict, FrozenSet, Optional
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
+from sqlalchemy.orm import Session
 
+from app.db.config import DatabaseConfigError
+from app.db.session import get_db
 from app.security.auth import (
     AuthConfigError,
     AuthenticationError,
     AuthorizationError,
     Principal,
     VALID_ROLES,
-    verify_access_token,
+    verify_access_token_db,
 )
 
 
@@ -109,8 +112,11 @@ def can_use_tool(principal: Optional[Principal], tool_name: str) -> bool:
     return principal.role in allowed_roles
 
 
-def get_current_principal(authorization: Optional[str] = Header(default=None)) -> Principal:
-    """FastAPI dependency that verifies a Bearer token and returns the Principal."""
+def get_current_principal(
+    authorization: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+) -> Principal:
+    """FastAPI dependency that verifies a Bearer token against current DB state."""
     if not authorization or not isinstance(authorization, str):
         raise HTTPException(
             status_code=401,
@@ -127,11 +133,16 @@ def get_current_principal(authorization: Optional[str] = Header(default=None)) -
         )
 
     try:
-        return verify_access_token(parts[1].strip())
+        return verify_access_token_db(db, parts[1].strip())
     except AuthConfigError:
         raise HTTPException(
             status_code=500,
             detail="Authentication service is not configured.",
+        )
+    except DatabaseConfigError:
+        raise HTTPException(
+            status_code=503,
+            detail="Database service is not configured.",
         )
     except AuthenticationError as exc:
         raise HTTPException(

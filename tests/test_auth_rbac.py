@@ -10,21 +10,61 @@ TEST_SECRET = "test-only-signing-secret-with-more-than-32-chars!"
 
 
 @pytest.fixture
-def configured_auth_env(monkeypatch):
+def configured_auth_env(monkeypatch, test_db_factory):
+    from app.db import db_session, models
+
+    hr_hash = auth.hash_password("hr-pass-123", scheme="pbkdf2_sha256")
+    mgr_hash = auth.hash_password("mgr-pass-123", scheme="pbkdf2_sha256")
+    emp_hash = auth.hash_password("emp-pass-123", scheme="pbkdf2_sha256")
+
+    with db_session(test_db_factory) as s:
+        alice = models.User(
+            username="alice_hr",
+            password_hash=hr_hash,
+            role="hr_admin",
+            is_active=True,
+            token_version=0,
+        )
+        bob = models.User(
+            username="bob_mgr",
+            password_hash=mgr_hash,
+            role="manager",
+            employee_id=2,
+            department="Research & Development",
+            is_active=True,
+            token_version=0,
+        )
+        carol = models.User(
+            username="carol_emp",
+            password_hash=emp_hash,
+            role="employee",
+            employee_id=1,
+            department="Sales",
+            is_active=True,
+            token_version=0,
+        )
+        s.add_all([alice, bob, carol])
+        s.flush()
+        s.add_all([
+            models.ManagerEmployeeAssignment(manager_user_id=bob.id, employee_id=1),
+            models.ManagerEmployeeAssignment(manager_user_id=bob.id, employee_id=4),
+        ])
+        s.commit()
+
     users = {
         "alice_hr": {
-            "password_hash": auth.hash_password("hr-pass-123", scheme="pbkdf2_sha256"),
+            "password_hash": hr_hash,
             "role": "hr_admin",
         },
         "bob_mgr": {
-            "password_hash": auth.hash_password("mgr-pass-123", scheme="pbkdf2_sha256"),
+            "password_hash": mgr_hash,
             "role": "manager",
             "employee_id": 2,
             "department": "Research & Development",
             "managed_employee_ids": [1, 4],
         },
         "carol_emp": {
-            "password_hash": auth.hash_password("emp-pass-123", scheme="pbkdf2_sha256"),
+            "password_hash": emp_hash,
             "role": "employee",
             "employee_id": 1,
             "department": "Sales",
@@ -187,33 +227,36 @@ def test_hr_admin_has_full_access(client, configured_auth_env, sample_employee_p
 # --- Streamlit session helper tests ---
 
 
-def test_streamlit_session_login_expiry_and_logout(configured_auth_env):
+def test_streamlit_session_login_expiry_and_logout(configured_auth_env, test_db_factory):
+    from app.db import db_session
+
     state = {}
 
-    # Unauthenticated user has no principal
-    assert session.get_authenticated_principal(state) is None
+    with db_session(test_db_factory) as db:
+        # Unauthenticated user has no principal
+        assert session.get_authenticated_principal(state, db=db) is None
 
-    # Login stores verified token and derives role from server config
-    principal = session.login_session(state, "carol_emp", "emp-pass-123")
-    assert principal.role == "employee"
-    assert session.SESSION_TOKEN_KEY in state
+        # Login stores verified token and derives role from database user
+        principal = session.login_session(state, "carol_emp", "emp-pass-123", db=db)
+        assert principal.role == "employee"
+        assert session.SESSION_TOKEN_KEY in state
 
-    resolved = session.get_authenticated_principal(state)
-    assert resolved is not None
-    assert resolved.username == "carol_emp"
-    assert resolved.role == "employee"
-    assert resolved.employee_id == 1
+        resolved = session.get_authenticated_principal(state, db=db)
+        assert resolved is not None
+        assert resolved.username == "carol_emp"
+        assert resolved.role == "employee"
+        assert resolved.employee_id == 1
 
-    # Logout clears session state
-    session.logout_session(state)
-    assert session.get_authenticated_principal(state) is None
-    assert session.SESSION_TOKEN_KEY not in state
+        # Logout clears session state
+        session.logout_session(state)
+        assert session.get_authenticated_principal(state, db=db) is None
+        assert session.SESSION_TOKEN_KEY not in state
 
-    # Expired session token is cleared and requires reauthentication
-    expired = auth.create_access_token(principal, expires_in=-5)
-    state[session.SESSION_TOKEN_KEY] = expired
-    assert session.get_authenticated_principal(state) is None
-    assert session.SESSION_TOKEN_KEY not in state
+        # Expired session token is cleared and requires reauthentication
+        expired = auth.create_access_token(principal, expires_in=-5)
+        state[session.SESSION_TOKEN_KEY] = expired
+        assert session.get_authenticated_principal(state, db=db) is None
+        assert session.SESSION_TOKEN_KEY not in state
 
 
 def test_direct_rbac_guards_enforce_permissions():
@@ -229,9 +272,9 @@ def test_login_rate_limiter_blocks_repeated_failures(configured_auth_env):
     limiter = auth.LoginRateLimiter(max_attempts=3, window_seconds=300, lockout_seconds=300)
     for _ in range(3):
         with pytest.raises(auth.AuthenticationError):
-            auth.authenticate_user("alice_hr", "bad-pass", rate_limiter=limiter)
+            auth.authenticate_user("alice_hr", "bad-pass", rate_limiter=limiter, allow_legacy=True)
     with pytest.raises(auth.RateLimitError):
-        auth.authenticate_user("alice_hr", "hr-pass-123", rate_limiter=limiter)
+        auth.authenticate_user("alice_hr", "hr-pass-123", rate_limiter=limiter, allow_legacy=True)
 
 
 # --- Security review regression tests ---
