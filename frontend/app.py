@@ -14,7 +14,7 @@ sys.path.insert(0, project_root)
 
 # Direct imports instead of HTTP calls
 from app.db.config import DatabaseConfigError
-from app.db.session import db_session
+from app.db.session import DATABASE_ERRORS, db_session
 from app.ml.predictor import get_risk_thresholds
 from app.security.auth import (
     AuthConfigError,
@@ -42,6 +42,7 @@ from app.services import (
     recommendation_service,
     skill_gap_service,
 )
+from app.utils.logging_config import get_logger
 from frontend import account_ui
 
 
@@ -57,7 +58,6 @@ def _load_local_service(module_name: str):
 
 
 recommendation_service = _load_local_service("recommendation_service")
-rag_service = _load_local_service("rag_service")
 
 # Load the agent module by absolute path to avoid a stale/colliding `app` package.
 agentic_service = _load_local_service("agentic_service")
@@ -251,6 +251,9 @@ if current_principal is None:
             st.error("Authentication service is not configured. Contact an administrator.")
         except AuthenticationError as exc:
             st.error(str(exc))
+        except DATABASE_ERRORS as exc:
+            get_logger().error("Login database error (%s)", type(exc).__name__)
+            st.error("Unable to connect to the database. Please try again.")
 
     with st.expander("Accept Invitation", expanded=False):
         with st.form("accept_invite_form", clear_on_submit=True):
@@ -324,7 +327,7 @@ with tab1:
             summary = fetch_json(DEFAULT_API_URL, "/dashboard/summary", current_principal)
             dept_rows = fetch_json(DEFAULT_API_URL, "/dashboard/attrition-by-department", current_principal)
             skill_payload = fetch_json(DEFAULT_API_URL, "/dashboard/skill-gaps?limit=100", current_principal)
-            recs_payload = fetch_json(DEFAULT_API_URL, "/dashboard/recommendations", current_principal)
+            recs_payload = summary.get("recommendations", {}) if isinstance(summary, dict) else {}
         else:
             summary, dept_rows, skill_payload, recs_payload = {}, [], [], {}
 

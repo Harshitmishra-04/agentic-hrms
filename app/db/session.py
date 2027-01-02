@@ -7,12 +7,15 @@ from contextlib import contextmanager
 from typing import Generator, Optional
 
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db.config import DatabaseConfig, get_database_config
 
-_lock = threading.Lock()
+DATABASE_ERRORS = (SQLAlchemyError,)
+
+_lock = threading.RLock()
 _engine: Optional[Engine] = None
 _session_factory: Optional[sessionmaker[Session]] = None
 
@@ -27,6 +30,22 @@ def _attach_sqlite_foreign_keys_pragma(engine: Engine) -> None:
             cursor.execute("PRAGMA foreign_keys=ON")
         finally:
             cursor.close()
+
+
+def _attach_postgres_statement_timeout(engine: Engine, statement_timeout_ms: int) -> None:
+    """Apply `SET LOCAL statement_timeout` at the start of every PostgreSQL transaction.
+
+    Uses a per-transaction `SET LOCAL` instead of a startup `options` parameter so
+    connections remain compatible with Neon's pooled PgBouncer transaction mode.
+    """
+    timeout_ms = int(statement_timeout_ms)
+    if timeout_ms <= 0:
+        raise ValueError("statement_timeout_ms must be a positive integer.")
+
+    @event.listens_for(engine, "begin")
+    def _set_local_statement_timeout(conn) -> None:
+        if conn.dialect.name == "postgresql":
+            conn.exec_driver_sql(f"SET LOCAL statement_timeout = {timeout_ms}")
 
 
 def create_db_engine(
@@ -49,6 +68,8 @@ def create_db_engine(
     engine = create_engine(config.url, **kwargs)
     if config.is_sqlite:
         _attach_sqlite_foreign_keys_pragma(engine)
+    elif config.dialect == "postgresql" and config.statement_timeout_ms is not None:
+        _attach_postgres_statement_timeout(engine, config.statement_timeout_ms)
     return engine
 
 

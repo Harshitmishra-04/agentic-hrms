@@ -568,3 +568,27 @@ def test_bootstrap_admin_allows_creation_when_only_inactive_admin_exists(test_db
     with db_session(test_db_factory) as db:
         with pytest.raises(BootstrapAdminError, match="already exists"):
             bootstrap_admin_user(db, username="third_admin", password=STRONG_PASSWORD)
+
+
+def test_login_session_operational_error_leaves_state_unauthenticated(
+    test_db_factory, auth_env, monkeypatch
+):
+    from sqlalchemy.exc import OperationalError
+
+    def boom(*_args, **_kwargs):
+        raise OperationalError("SELECT 1", {}, Exception("connection timed out"))
+
+    monkeypatch.setattr(session, "authenticate_user_db", boom)
+    state = {}
+    with db_session(test_db_factory) as db:
+        with pytest.raises(OperationalError):
+            session.login_session(state, "any_user", STRONG_PASSWORD, db=db)
+
+    assert session.SESSION_TOKEN_KEY not in state
+
+
+def test_frontend_avoids_duplicate_recommendations_and_rag_reload():
+    src = open("frontend/app.py", encoding="utf-8").read()
+    assert 'fetch_json(DEFAULT_API_URL, "/dashboard/recommendations"' not in src
+    assert '_load_local_service("rag_service")' not in src
+    assert 'summary.get("recommendations", {})' in src

@@ -36,6 +36,7 @@ class DatabaseConfig:
     is_in_memory: bool
     connect_args: Dict[str, Any] = field(default_factory=dict)
     pool_kwargs: Dict[str, Any] = field(default_factory=dict)
+    statement_timeout_ms: Optional[int] = None
 
 
 def _get_app_env() -> str:
@@ -125,16 +126,31 @@ def get_database_config(
             pool_kwargs={},
         )
 
+    raw_statement_timeout = os.getenv("DB_STATEMENT_TIMEOUT_MS", "15000").strip()
+    try:
+        statement_timeout_ms = int(raw_statement_timeout)
+    except ValueError as exc:
+        raise DatabaseConfigError(
+            "DB_STATEMENT_TIMEOUT_MS must be a positive integer."
+        ) from exc
+    if statement_timeout_ms <= 0:
+        raise DatabaseConfigError(
+            "DB_STATEMENT_TIMEOUT_MS must be a positive integer."
+        )
+
     return DatabaseConfig(
         url=normalized,
         dialect="postgresql",
         is_sqlite=False,
         is_in_memory=False,
-        connect_args={"connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT", "10"))},
+        connect_args={
+            "connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT", "10")),
+        },
         pool_kwargs={
             "pool_pre_ping": True,
             "pool_size": int(os.getenv("DB_POOL_SIZE", "5")),
             "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "5")),
             "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "10")),
         },
+        statement_timeout_ms=statement_timeout_ms,
     )
